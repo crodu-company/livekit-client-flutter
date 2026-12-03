@@ -187,6 +187,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     //
     _engineListener = this.engine.createListener();
     _setUpEngineListeners();
+    this.engine.onClosing = _cleanUpAfterClosing;
 
     _signalListener = this.engine.signalClient.createListener();
     _setUpSignalListeners();
@@ -402,6 +403,8 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     } finally {
       if (!didConnect) {
         await NativeAudioManagement.stop();
+        // the engine may have ended the session, return once it is cleaned up
+        await _cleaningUp;
       }
     }
   }
@@ -800,7 +803,8 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
         );
       }
     } finally {
-      await cancelListen?.call();
+      // the cleanup does not throw: the caller gets the error it ended with
+      await runCleanUpStep('stop listening to the engine', () => cancelListen?.call());
       await _cleanUp();
     }
   }
@@ -1120,14 +1124,33 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 }
 
 extension RoomPrivateMethods on Room {
-  // resets internal state to a re-usable state, one cleanup at a time
+  // The engine started ending the session: the room is cleaned up right after
+  // it. Set before the engine tears anything down, so connect() and
+  // disconnect() wait for both from now on.
+  void _cleanUpAfterClosing(Future<void> closing) {
+    final previous = _cleaningUp;
+    late final Future<void> cleaning;
+    cleaning = _cleaningUp = () async {
+      try {
+        await previous;
+        await closing;
+        await _cleanUpOnce(disposeLocalParticipant: false);
+      } finally {
+        if (identical(_cleaningUp, cleaning)) _cleaningUp = null;
+      }
+    }();
+  }
+
+  // resets internal state to a re-usable state, one cleanup at a time; it
+  // does not throw, a step that fails does not keep the ones after it
   Future<void> _cleanUp({bool disposeLocalParticipant = true}) async {
     final running = _cleaningUp;
     if (running != null) {
       await running;
       // the cleanup in progress may have kept the local participant
-      if (disposeLocalParticipant && _localParticipant != null) {
-        await _localParticipant?.dispose();
+      final localParticipant = _localParticipant;
+      if (disposeLocalParticipant && localParticipant != null) {
+        await runCleanUpStep('dispose local participant', localParticipant.dispose);
         _localParticipant = null;
       }
       return;
@@ -1147,28 +1170,33 @@ extension RoomPrivateMethods on Room {
     final participants = _remoteParticipants.toList();
     _remoteParticipants.clear();
     for (final participant in participants) {
-      await participant.removeAllPublishedTracks(notify: false);
+      await runCleanUpStep('remove remote tracks', () => participant.removeAllPublishedTracks(notify: false));
       // RemoteParticipant is responsible for disposing resources
-      await participant.dispose();
+      await runCleanUpStep('dispose remote participant', participant.dispose);
     }
     _pendingTrackQueue.clear();
 
-    // clean up LocalParticipant
-    await localParticipant?.unpublishAllTracks();
-
-    if (disposeLocalParticipant) {
-      await localParticipant?.dispose();
-      _localParticipant = null;
+    // clean up LocalParticipant, each track on its own: one that fails to stop
+    // does not keep the others published
+    final localParticipant = this.localParticipant;
+    if (localParticipant != null) {
+      for (final trackSid in localParticipant.trackPublications.keys.toList()) {
+        await runCleanUpStep('unpublish local track', () => localParticipant.removePublishedTrack(trackSid));
+      }
+      if (disposeLocalParticipant) {
+        await runCleanUpStep('dispose local participant', localParticipant.dispose);
+        _localParticipant = null;
+      }
     }
 
     _activeSpeakers.clear();
 
-    await preConnectAudioBuffer.reset();
+    await runCleanUpStep('reset pre-connect audio buffer', preConnectAudioBuffer.reset);
 
     // clean up engine
     await engine.cleanUp();
 
-    await NativeAudioManagement.stop();
+    await runCleanUpStep('stop native audio', NativeAudioManagement.stop);
 
     // reset params
     _roomInfo = null;

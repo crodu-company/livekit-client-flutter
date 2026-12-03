@@ -141,7 +141,13 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
   // Teardown of a session that ended because a full reconnect is not allowed.
   // Shared with disconnect() so the session ends with one EngineDisconnectedEvent.
+  // Completes once the engine is cleaned up and the event has been emitted.
   Future<void>? _closing;
+
+  /// Called as soon as the engine starts ending a session on its own, with the
+  /// Future of that teardown, so the room can tie its cleanup to it.
+  @internal
+  void Function(Future<void> closing)? onClosing;
 
   // Completed by _close(): a connect() still waiting for the session stops
   // waiting and leaves the disconnect to _close().
@@ -244,6 +250,9 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     FastConnectOptions? fastConnectOptions,
     RegionUrlProvider? regionUrlProvider,
   }) async {
+    // the session the engine is still ending is torn down before a new one starts
+    await _closing;
+
     this.url = url;
     this.token = token;
     // update new options (if exists)
@@ -307,6 +316,8 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
           ),
         );
       }
+      // the session _close() ended: return once it is torn down
+      if (sessionClosed.isCompleted) await _closing;
       rethrow;
     }
   }
@@ -340,18 +351,19 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     }
   }
 
-  // resets internal state to a re-usable state
+  // resets internal state to a re-usable state; a step that fails does not
+  // keep the ones after it from running, the signal connection always closes
   Future<void> cleanUp() async {
     logger.fine('[$objectId] cleanUp()');
 
-    await publisher?.dispose();
+    await runCleanUpStep('dispose publisher', () => publisher?.dispose());
     publisher = null;
     _hasPublished = false;
 
-    await subscriber?.dispose();
+    await runCleanUpStep('dispose subscriber', () => subscriber?.dispose());
     subscriber = null;
 
-    await signalClient.cleanUp();
+    await runCleanUpStep('clean up signal client', signalClient.cleanUp);
 
     fullReconnectOnNext = false;
     _attemptingReconnect = false;
@@ -1682,8 +1694,8 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     } else {
       if (isPendingReconnect) {
         logger.fine('disconnect: Cancel the reconnection processing!');
-        await signalClient.cleanUp();
-        await _signalListener.cancelAll();
+        await runCleanUpStep('clean up signal client', signalClient.cleanUp);
+        await runCleanUpStep('cancel signal listeners', _signalListener.cancelAll);
         _clearPendingReconnect();
       }
       await cleanUp();
@@ -1693,16 +1705,23 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
   Future<void> _close(DisconnectReason reason) {
     _isClosed = true;
-    return _closing ??= () async {
-      events.emit(EngineClosingEvent());
-      // a connect() still waiting for this session stops waiting
-      final sessionClosed = _sessionClosed;
-      if (sessionClosed != null && !sessionClosed.isCompleted) sessionClosed.complete();
-      await cleanUp();
-      // cleanUp() keeps it for a reconnect, the session that ends here has none
-      await signalClient.stopConnectivityMonitoring();
-      events.emit(EngineDisconnectedEvent(reason: reason));
-    }();
+    final running = _closing;
+    if (running != null) return running;
+    final closing = _closing = _endSession(reason);
+    // before anything of the session is torn down
+    onClosing?.call(closing);
+    return closing;
+  }
+
+  Future<void> _endSession(DisconnectReason reason) async {
+    events.emit(EngineClosingEvent());
+    // a connect() still waiting for this session stops waiting
+    final sessionClosed = _sessionClosed;
+    if (sessionClosed != null && !sessionClosed.isCompleted) sessionClosed.complete();
+    await cleanUp();
+    // cleanUp() keeps it for a reconnect, the session that ends here has none
+    await runCleanUpStep('stop connectivity monitoring', signalClient.stopConnectivityMonitoring);
+    events.emit(EngineDisconnectedEvent(reason: reason));
   }
 
   void setRegionUrlProvider(RegionUrlProvider provider) {
@@ -1882,4 +1901,15 @@ Future<String?> getConnectedAddress(rtc.RTCPeerConnection pc) async {
   }
   final selectedID = report.values['remoteCandidateId'] as String;
   return candidates[selectedID];
+}
+
+/// Runs one step of a cleanup. A failure is logged and does not keep the steps
+/// after it from running.
+@internal
+Future<void> runCleanUpStep(String step, FutureOr<void> Function() run) async {
+  try {
+    await run();
+  } catch (error, stackTrace) {
+    logger.warning('cleanUp: $step failed: $error', error, stackTrace);
+  }
 }
