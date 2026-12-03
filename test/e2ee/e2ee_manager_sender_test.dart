@@ -50,12 +50,13 @@ void main() {
 
   LocalTrackPublication<LocalAudioTrack> addPublication({
     lk_models.Encryption_Type encryption = lk_models.Encryption_Type.GCM,
+    String sid = 'local_mic_track_sid',
   }) {
     final lp = room.localParticipant!;
     final pub = LocalTrackPublication<LocalAudioTrack>(
       participant: lp,
       info: lk_models.TrackInfo(
-        sid: 'local_mic_track_sid',
+        sid: sid,
         type: lk_models.TrackType.AUDIO,
         source: lk_models.TrackSource.MICROPHONE,
         encryption: encryption,
@@ -253,6 +254,131 @@ void main() {
     expect(manager.localTrackE2EEResult(publication), isNull);
   });
 
+  test('a publication taken out of the participant during setup gets no result', () async {
+    final cryptor = factory.next = _FakeFrameCryptor()..reportOkOnEnable = true;
+    factory.gate = Completer<void>();
+
+    emitPublished();
+    await settle();
+    // removePublishedTrack() takes it out of the map first, and emits
+    // LocalTrackUnpublishedEvent only once the track has stopped
+    room.localParticipant!.trackPublications.remove(publication.sid);
+    factory.gate!.complete();
+    await settle();
+
+    expect(manager.localTrackE2EEResult(publication), isNull);
+    expect(stateEvents, isEmpty);
+    expect(cryptor.disposeCount, 1);
+
+    emitUnpublished();
+    await settle();
+    expect(cryptor.disposeCount, 1);
+  });
+
+  test('a publication taken out of the participant reports nothing more', () async {
+    final cryptor = factory.next = _FakeFrameCryptor();
+
+    emitPublished();
+    await settle();
+    room.localParticipant!.trackPublications.remove(publication.sid);
+    cryptor.report(rtc.FrameCryptorState.FrameCryptorStateOk);
+    await settle();
+
+    expect(manager.localTrackE2EEResult(publication), isNull);
+    expect(stateEvents, isEmpty);
+  });
+
+  test('unpublish releases the encryptor even when disabling it fails', () async {
+    final cryptor = factory.next = _FakeFrameCryptor()..disableError = StateError('disable failed');
+
+    emitPublished();
+    await settle();
+    emitUnpublished();
+    await settle();
+
+    expect(cryptor.disposeCount, 1);
+    expect(manager.localTrackE2EEResult(publication), isNull);
+  });
+
+  test('unpublish during setup releases the encryptor even when disabling it fails', () async {
+    final cryptor = factory.next = _FakeFrameCryptor()
+      ..enableGate = Completer<void>()
+      ..disableError = StateError('disable failed');
+
+    emitPublished();
+    await settle();
+    emitUnpublished();
+    await settle();
+    cryptor.enableGate!.complete();
+    await settle();
+
+    expect(cryptor.disposeCount, 1);
+    expect(manager.localTrackE2EEResult(publication), isNull);
+    expect(stateEvents, isEmpty);
+  });
+
+  test('setup with another room releases each encryptor once', () async {
+    final cryptor = factory.next = _FakeFrameCryptor()
+      ..setKeyIndexGate = Completer<void>()
+      ..setKeyIndexError = StateError('setKeyIndex failed')
+      ..disposeGate = Completer<void>();
+
+    emitPublished();
+    await settle();
+    final other = E2EContainer();
+    addTearDown(other.dispose);
+    final switching = manager.setup(other.room);
+    await settle();
+    // the setup fails while the encryptor is being disposed
+    cryptor.setKeyIndexGate!.complete();
+    await settle();
+    cryptor.disposeGate!.complete();
+    await switching;
+    await settle();
+
+    expect(cryptor.disposeCount, 1);
+    expect(manager.localTrackE2EEResult(publication), isNull);
+  });
+
+  test('publishing again without an unpublish releases the previous result', () async {
+    final oldCryptor = factory.next = _FakeFrameCryptor()..reportOkOnEnable = true;
+    emitPublished();
+    await settle();
+    expect(manager.localTrackE2EEResult(publication)?.state, E2EEState.kOk);
+    final oldPublication = publication;
+
+    // a full reconnect: rePublishAllTracks() clears the publications and
+    // publishes the track again on a new sender, without unpublishing it
+    room.localParticipant!.trackPublications.clear();
+    final newSender = _FakeSender();
+    track.transceiver = _FakeTransceiver(newSender);
+    publication = addPublication(sid: 'local_mic_track_sid_2');
+    final newCryptor = factory.next = _FakeFrameCryptor()..reportOkOnEnable = true;
+    emitPublished();
+    await settle();
+
+    expect(manager.localTrackE2EEResult(oldPublication), isNull);
+    expect(oldCryptor.disposeCount, 1);
+    final result = manager.localTrackE2EEResult(publication);
+    expect(identical(result?.sender, newSender), isTrue);
+    expect(result?.state, E2EEState.kOk);
+    expect(newCryptor.disposeCount, 0);
+  });
+
+  test('a publication gone after a reconnect releases its encryptor', () async {
+    final cryptor = factory.next = _FakeFrameCryptor()..reportOkOnEnable = true;
+    emitPublished();
+    await settle();
+
+    // publishing it again failed, the reconnect completed all the same
+    room.localParticipant!.trackPublications.clear();
+    room.events.emit(const RoomReconnectedEvent());
+    await settle();
+
+    expect(manager.localTrackE2EEResult(publication), isNull);
+    expect(cryptor.disposeCount, 1);
+  });
+
   test('a publication without encryption has no result', () async {
     room.localParticipant!.trackPublications.clear();
     publication = addPublication(encryption: lk_models.Encryption_Type.NONE);
@@ -292,7 +418,10 @@ class _FakeFrameCryptor extends Fake implements rtc.FrameCryptor {
 
   bool reportOkOnEnable = false;
   Completer<void>? enableGate;
+  Object? disableError;
+  Completer<void>? setKeyIndexGate;
   Object? setKeyIndexError;
+  Completer<void>? disposeGate;
   bool isEnabled = false;
   bool? callbackSetBeforeEnable;
   int disposeCount = 0;
@@ -307,6 +436,8 @@ class _FakeFrameCryptor extends Fake implements rtc.FrameCryptor {
     if (enabled) {
       callbackSetBeforeEnable ??= onFrameCryptorStateChanged != null;
     }
+    final disableError = this.disableError;
+    if (!enabled && disableError != null) throw disableError;
     isEnabled = enabled;
     // the native side may report as soon as the encryptor is enabled
     if (enabled && reportOkOnEnable) report(rtc.FrameCryptorState.FrameCryptorStateOk);
@@ -316,6 +447,7 @@ class _FakeFrameCryptor extends Fake implements rtc.FrameCryptor {
 
   @override
   Future<bool> setKeyIndex(int index) async {
+    await setKeyIndexGate?.future;
     final error = setKeyIndexError;
     if (error != null) throw error;
     return true;
@@ -327,6 +459,7 @@ class _FakeFrameCryptor extends Fake implements rtc.FrameCryptor {
   @override
   Future<void> dispose() async {
     disposeCount++;
+    await disposeGate?.future;
   }
 }
 
