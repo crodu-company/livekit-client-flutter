@@ -22,9 +22,11 @@ library;
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 
 import 'package:livekit_client/livekit_client.dart';
 import 'package:livekit_client/src/core/engine.dart';
+import 'package:livekit_client/src/core/transport.dart' show PeerConnectionCreate;
 import 'package:livekit_client/src/internal/events.dart';
 import 'package:livekit_client/src/proto/livekit_models.pb.dart' as lk_models;
 import 'package:livekit_client/src/proto/livekit_rtc.pb.dart' as lk_rtc;
@@ -33,6 +35,7 @@ import 'package:livekit_client/src/types/internal.dart';
 import '../mock/e2e_container.dart';
 import '../mock/e2ee_fake_manager.dart';
 import '../mock/peerconnection_mock.dart';
+import 'signal_client_test.dart' show exampleUri, joinResponse, token;
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -54,9 +57,15 @@ void main() {
     final roomEvents = <RoomEvent>[];
     final engineEvents = <EngineEvent>[];
 
-    Future<void> connect({lk_models.ClientConfiguration? clientConfiguration}) async {
+    Future<void> connect({
+      lk_models.ClientConfiguration? clientConfiguration,
+      PeerConnectionCreate? peerConnectionCreate,
+    }) async {
       resetMockDataChannels();
-      container = E2EContainer(roomOptions: const RoomOptions(allowFullReconnect: false));
+      container = E2EContainer(
+        roomOptions: const RoomOptions(allowFullReconnect: false),
+        peerConnectionCreate: peerConnectionCreate,
+      );
       room = container.room;
       engine = container.engine;
       // An E2EE room connects with a copy of RoomOptions, the option must survive it.
@@ -142,6 +151,113 @@ void main() {
       await room.disconnect().timeout(const Duration(seconds: 2));
       await settle();
 
+      expectSingleLossDisconnect();
+    });
+
+    test('a peer failure during the first connect ends the session once', () async {
+      resetMockDataChannels();
+      container = E2EContainer(roomOptions: const RoomOptions(allowFullReconnect: false));
+      room = container.room;
+      engine = container.engine;
+      roomEvents.clear();
+      engineEvents.clear();
+      room.events.listen(roomEvents.add);
+      engine.events.listen(engineEvents.add);
+
+      final stopwatch = Stopwatch()..start();
+      Object? connectError;
+      final connecting = room
+          .connect(exampleUri, token, connectOptions: const ConnectOptions(timeouts: _twoSecondTimeouts))
+          .then<void>((_) {}, onError: (Object error) => connectError = error);
+      // the server answers the join, the primary peer connection then fails
+      await Future<void>.delayed(const Duration(milliseconds: 1));
+      container.wsConnector.onData(joinResponse.writeToBuffer());
+      for (var i = 0; i < 100 && engine.subscriber == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      (engine.subscriber!.pc as MockPeerConnection).connectionState =
+          rtc.RTCPeerConnectionState.RTCPeerConnectionStateFailed;
+
+      await connecting;
+      stopwatch.stop();
+      await settle();
+
+      expectSingleLossDisconnect();
+      expect(connectError, isNotNull, reason: 'the first connect fails');
+      expect(
+        stopwatch.elapsed,
+        lessThan(_twoSecondTimeouts.connection),
+        reason: 'the wait for the peer ends with the session, not with its timeout',
+      );
+    });
+
+    test('disconnect() during the close returns after the room cleanup', () async {
+      await connect();
+      final stopGate = Completer<void>();
+      final mediaTrack = _addLocalTrack(room, stopGate: stopGate);
+
+      engine.fullReconnectOnNext = true;
+      unawaited(engine.attemptReconnect(ClientDisconnectReason.reconnectRetry));
+      var disconnected = false;
+      final disconnecting = room.disconnect().then((_) => disconnected = true);
+      await settle();
+      expect(mediaTrack.stopStarted, isTrue, reason: 'the room cleanup is stopping the track');
+      expect(disconnected, isFalse, reason: 'disconnect() returns once the room is clean');
+
+      stopGate.complete();
+      await disconnecting.timeout(const Duration(seconds: 2));
+      await settle();
+
+      expect(room.localParticipant, isNull);
+      expectSingleLossDisconnect();
+    });
+
+    test('connect() after the session ended waits for the room cleanup', () async {
+      await connect();
+      final stopGate = Completer<void>();
+      _addLocalTrack(room, stopGate: stopGate);
+
+      engine.fullReconnectOnNext = true;
+      unawaited(engine.attemptReconnect(ClientDisconnectReason.reconnectRetry));
+      await settle();
+      final handlers = container.wsConnector.handlers;
+      final reconnecting = room.connect(exampleUri, token);
+      await settle();
+      expect(
+        identical(container.wsConnector.handlers, handlers),
+        isTrue,
+        reason: 'no new connection while the previous session is cleaned up',
+      );
+
+      stopGate.complete();
+      await _awaitNewSocket(container, handlers);
+      await container.answerJoin();
+      await reconnecting.timeout(const Duration(seconds: 2));
+      await settle();
+
+      expect(room.connectionState, ConnectionState.connected);
+      expect(engine.isClosed, isFalse);
+      expect(roomEvents.whereType<RoomDisconnectedEvent>(), hasLength(1));
+    });
+
+    test('disconnect() counts its limit from when it starts waiting', () async {
+      await connect(peerConnectionCreate: _SlowClosePeerConnection.create);
+      final closeGate = _SlowClosePeerConnection.closeGate = Completer<void>();
+      addTearDown(() => _SlowClosePeerConnection.closeGate = null);
+
+      engine.fullReconnectOnNext = true;
+      unawaited(engine.attemptReconnect(ClientDisconnectReason.reconnectRetry));
+      final uncaught = <Object>[];
+      final outcome = _disconnectWithLimit(room, const Duration(milliseconds: 100), uncaught);
+      // closing the peer connections takes longer than the limit
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      closeGate.complete();
+
+      final error = await outcome.timeout(const Duration(seconds: 2));
+      await settle();
+      expect(uncaught, isEmpty);
+      expect(error, isNull, reason: 'disconnect() completes');
+      expect(room.localParticipant, isNull, reason: 'the room cleanup ran');
       expectSingleLossDisconnect();
     });
 
@@ -231,6 +347,22 @@ void main() {
       expect(room.connectionState, ConnectionState.connected);
     });
   });
+
+  group('Room.disconnect() with default options', () {
+    test('a leave the server does not answer still cleans up the room', () async {
+      resetMockDataChannels();
+      final container = E2EContainer();
+      addTearDown(container.dispose);
+      await container.connectRoom();
+
+      final uncaught = <Object>[];
+      final error = await _disconnectWithLimit(container.room, const Duration(milliseconds: 100), uncaught);
+
+      expect(error, isA<LiveKitException>(), reason: 'no answer to the leave within the limit');
+      expect(uncaught, isEmpty);
+      expect(container.room.localParticipant, isNull, reason: 'the room cleanup ran');
+    });
+  });
 }
 
 /// Spin until the SDK opens a new signal socket, returning its URI.
@@ -240,4 +372,121 @@ Future<Uri> _awaitNewSocket(E2EContainer container, Object? previousHandlers) as
   }
   expect(identical(container.wsConnector.handlers, previousHandlers), isFalse, reason: 'no new signal connection');
   return container.wsConnector.uri!;
+}
+
+const _twoSecondTimeouts = Timeouts(
+  connection: Duration(seconds: 2),
+  debounce: Duration(milliseconds: 20),
+  publish: Duration(seconds: 2),
+  subscribe: Duration(seconds: 2),
+  peerConnection: Duration(seconds: 2),
+  iceRestart: Duration(seconds: 2),
+);
+
+/// Room.disconnect() waits up to 10 s for the engine; in here that limit is
+/// [limit]. Completes with the error disconnect() ended with, or null. Errors
+/// nobody handled go to [uncaught].
+Future<Object?> _disconnectWithLimit(Room room, Duration limit, List<Object> uncaught) {
+  final outcome = Completer<Object?>();
+  runZonedGuarded(
+    () {
+      room.disconnect().then(
+        (_) => outcome.complete(null),
+        onError: (Object error) => outcome.complete(error),
+      );
+    },
+    (error, _) => uncaught.add(error),
+    zoneSpecification: ZoneSpecification(
+      createTimer: (self, parent, zone, duration, callback) =>
+          parent.createTimer(zone, duration == const Duration(seconds: 10) ? limit : duration, callback),
+    ),
+  );
+  return outcome.future;
+}
+
+/// A published microphone track whose capture stops only once [stopGate]
+/// completes.
+_FakeMediaStreamTrack _addLocalTrack(Room room, {required Completer<void> stopGate}) {
+  final mediaTrack = _FakeMediaStreamTrack(stopGate);
+  final track = LocalAudioTrack(
+    TrackSource.microphone,
+    _FakeMediaStream('mic-stream'),
+    mediaTrack,
+    const AudioCaptureOptions(),
+  );
+  final participant = room.localParticipant!;
+  participant.addTrackPublication(
+    LocalTrackPublication<LocalAudioTrack>(
+      participant: participant,
+      info: lk_models.TrackInfo(
+        sid: 'local_mic_track_sid',
+        type: lk_models.TrackType.AUDIO,
+        source: lk_models.TrackSource.MICROPHONE,
+      ),
+      track: track,
+    ),
+  );
+  return mediaTrack;
+}
+
+class _SlowClosePeerConnection extends MockPeerConnection {
+  static Completer<void>? closeGate;
+
+  static Future<rtc.RTCPeerConnection> create(
+    Map<String, dynamic> configuration, [
+    Map<String, dynamic>? constraints,
+  ]) async => _SlowClosePeerConnection();
+
+  @override
+  Future<void> close() async {
+    await closeGate?.future;
+    await super.close();
+  }
+}
+
+class _FakeMediaStream extends Fake implements rtc.MediaStream {
+  _FakeMediaStream(this.id);
+
+  @override
+  final String id;
+
+  @override
+  Future<void> dispose() async {}
+}
+
+class _FakeMediaStreamTrack extends Fake implements rtc.MediaStreamTrack {
+  _FakeMediaStreamTrack(this.stopGate);
+
+  final Completer<void> stopGate;
+  bool stopStarted = false;
+
+  @override
+  rtc.StreamTrackCallback? onEnded;
+
+  @override
+  rtc.StreamTrackCallback? onMute;
+
+  @override
+  rtc.StreamTrackCallback? onUnMute;
+
+  @override
+  bool enabled = true;
+
+  @override
+  bool? get muted => false;
+
+  @override
+  Future<void> stop() async {
+    stopStarted = true;
+    await stopGate.future;
+  }
+
+  @override
+  Future<void> dispose() async {}
+
+  @override
+  String get id => 'mic-1';
+
+  @override
+  String get kind => 'audio';
 }
