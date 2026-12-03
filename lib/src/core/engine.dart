@@ -1158,6 +1158,18 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       fullReconnectOnNext = true;
     }
 
+    if (fullReconnectOnNext && !roomOptions.allowFullReconnect) {
+      // End the session like an exhausted retry does. Closed and with no
+      // pending reconnect before the first await, so a Room.disconnect()
+      // meanwhile does not run a second cleanup or emit a second disconnect.
+      logger.fine('attemptReconnect: full reconnect not allowed, disconnecting...');
+      _isClosed = true;
+      _clearPendingReconnect();
+      await cleanUp();
+      events.emit(EngineDisconnectedEvent(reason: DisconnectReason.disconnected));
+      return;
+    }
+
     // Consume the flag up front: this attempt's mode is now fixed, and from
     // here a `true` value unambiguously means a *new* full-reconnect request
     // arrived while we were running (e.g. a server RECONNECT leave during a

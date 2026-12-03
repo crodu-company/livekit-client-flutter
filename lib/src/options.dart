@@ -283,6 +283,11 @@ class RoomOptions {
   /// Options for SDK-owned network requests.
   final NetworkOptions networkOptions;
 
+  /// Whether the engine may re-join the room (full reconnect) when the
+  /// session cannot be resumed. When false the session ends with a
+  /// `RoomDisconnectedEvent` instead. Defaults to true.
+  final bool allowFullReconnect;
+
   /// deprecated, use [createVisualizer] instead
   /// please refer to example/lib/widgets/sound_waveform.dart
   @Deprecated('Use createVisualizer instead')
@@ -303,6 +308,7 @@ class RoomOptions {
     this.enableVisualizer = false,
     this.fastPublish = true,
     this.networkOptions = const NetworkOptions(),
+    this.allowFullReconnect = true,
   });
 
   RoomOptions copyWith({
@@ -319,6 +325,7 @@ class RoomOptions {
     E2EEOptions? encryption,
     bool? fastPublish,
     NetworkOptions? networkOptions,
+    bool? allowFullReconnect,
   }) {
     return RoomOptions(
       defaultCameraCaptureOptions: defaultCameraCaptureOptions ?? this.defaultCameraCaptureOptions,
@@ -335,6 +342,7 @@ class RoomOptions {
       encryption: encryption ?? this.encryption,
       fastPublish: fastPublish ?? this.fastPublish,
       networkOptions: networkOptions ?? this.networkOptions,
+      allowFullReconnect: allowFullReconnect ?? this.allowFullReconnect,
     );
   }
 }
