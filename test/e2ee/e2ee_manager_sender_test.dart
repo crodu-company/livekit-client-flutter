@@ -31,6 +31,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:livekit_client/livekit_client.dart';
 import 'package:livekit_client/src/extensions.dart';
 import 'package:livekit_client/src/proto/livekit_models.pb.dart' as lk_models;
+import 'package:livekit_client/src/proto/livekit_rtc.pb.dart' as lk_rtc;
 import '../mock/e2e_container.dart';
 import '../mock/e2ee_fake_manager.dart';
 
@@ -79,6 +80,31 @@ void main() {
 
   Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 20));
 
+  E2EEManager createManager() => E2EEManager(
+    BaseKeyProvider(
+      TestKeyProvider(),
+      rtc.KeyProviderOptions(
+        sharedKey: true,
+        ratchetSalt: Uint8List(16),
+        ratchetWindowSize: 16,
+        keyRingSize: 1,
+        failureTolerance: -1,
+        discardFrameWhenCryptorNotReady: false,
+      ),
+    ),
+    cryptorFactory: factory,
+  );
+
+  // the server ends the session
+  void serverDisconnects(E2EContainer container) => container.wsConnector.onData(
+    lk_rtc.SignalResponse(
+      leave: lk_rtc.LeaveRequest(
+        action: lk_rtc.LeaveRequest_Action.DISCONNECT,
+        reason: lk_models.DisconnectReason.SERVER_SHUTDOWN,
+      ),
+    ).writeToBuffer(),
+  );
+
   setUp(() async {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger.setMockMethodCallHandler(
       methodChannel,
@@ -90,20 +116,7 @@ void main() {
     await container.connectRoom();
 
     factory = _FakeFrameCryptorFactory();
-    manager = E2EEManager(
-      BaseKeyProvider(
-        TestKeyProvider(),
-        rtc.KeyProviderOptions(
-          sharedKey: true,
-          ratchetSalt: Uint8List(16),
-          ratchetWindowSize: 16,
-          keyRingSize: 1,
-          failureTolerance: -1,
-          discardFrameWhenCryptorNotReady: false,
-        ),
-      ),
-      cryptorFactory: factory,
-    );
+    manager = createManager();
     await manager.setup(room);
 
     sender = _FakeSender();
@@ -379,6 +392,89 @@ void main() {
     expect(cryptor.disposeCount, 1);
   });
 
+  test('a republication that fails leaves no encryptor behind, the room closing releases nothing twice', () async {
+    // the room's own listeners run here: the failed republication is reported
+    // as an error nobody handled
+    final uncaught = <Object>[];
+    late E2EContainer restarting;
+    runZonedGuarded(() => restarting = E2EContainer(), (error, _) => uncaught.add(error));
+    addTearDown(() => restarting.dispose());
+    await restarting.connectRoom();
+    final restartingManager = createManager();
+    await restartingManager.setup(restarting.room);
+
+    final participant = restarting.room.localParticipant!;
+    final failingTrack = _FailingCaptureAudioTrack(_FakeMediaStream('mic-stream'), _FakeMediaStreamTrack());
+    failingTrack.transceiver = _FakeTransceiver(_FakeSender());
+    final failingPublication = LocalTrackPublication<LocalAudioTrack>(
+      participant: participant,
+      info: lk_models.TrackInfo(
+        sid: 'local_mic_track_sid',
+        type: lk_models.TrackType.AUDIO,
+        source: lk_models.TrackSource.MICROPHONE,
+        encryption: lk_models.Encryption_Type.GCM,
+      ),
+      track: failingTrack,
+    );
+    participant.addTrackPublication(failingPublication);
+    final cryptor = factory.next = _FakeFrameCryptor()..reportOkOnEnable = true;
+    [participant.events, restarting.room.events].emit(
+      LocalTrackPublishedEvent(participant: participant, publication: failingPublication),
+    );
+    await settle();
+    expect(restartingManager.localTrackE2EEResult(failingPublication)?.state, E2EEState.kOk);
+
+    // a full reconnect re-joins and publishes the track again, which fails
+    final handlers = restarting.wsConnector.handlers;
+    restarting.engine.fullReconnectOnNext = true;
+    restarting.wsConnector.onDispose();
+    for (var i = 0; i < 200 && identical(restarting.wsConnector.handlers, handlers); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    await restarting.answerJoin();
+    for (var i = 0; i < 200 && uncaught.isEmpty; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    await settle();
+    expect(uncaught, contains(isA<StateError>()), reason: 'the republication failed');
+    expect(participant.trackPublications, isEmpty);
+    expect(cryptor.disposeCount, 1, reason: 'the encryptor of the replaced sender is released');
+
+    serverDisconnects(restarting);
+    await restarting.room.events.waitFor<RoomDisconnectedEvent>(duration: const Duration(seconds: 2));
+    await settle();
+
+    expect(cryptor.disposeCount, 1);
+    expect(restartingManager.localTrackE2EEResult(failingPublication), isNull);
+  });
+
+  test('the room closing releases every encryptor, whatever the publications', () async {
+    final cryptor = factory.next = _FakeFrameCryptor()..reportOkOnEnable = true;
+    emitPublished();
+    await settle();
+    // the publication left the participant without any event
+    room.localParticipant!.trackPublications.clear();
+
+    serverDisconnects(container);
+    await room.events.waitFor<RoomDisconnectedEvent>(duration: const Duration(seconds: 2));
+    await settle();
+
+    expect(cryptor.disposeCount, 1);
+    expect(manager.localTrackE2EEResult(publication), isNull);
+  });
+
+  test('disposing the room releases every encryptor, whatever the publications', () async {
+    final cryptor = factory.next = _FakeFrameCryptor()..reportOkOnEnable = true;
+    emitPublished();
+    await settle();
+    room.localParticipant!.trackPublications.clear();
+
+    await room.dispose();
+    await settle();
+
+    expect(cryptor.disposeCount, 1);
+  });
+
   test('a publication without encryption has no result', () async {
     room.localParticipant!.trackPublications.clear();
     publication = addPublication(encryption: lk_models.Encryption_Type.NONE);
@@ -461,6 +557,14 @@ class _FakeFrameCryptor extends Fake implements rtc.FrameCryptor {
     disposeCount++;
     await disposeGate?.future;
   }
+}
+
+class _FailingCaptureAudioTrack extends LocalAudioTrack {
+  _FailingCaptureAudioTrack(rtc.MediaStream stream, rtc.MediaStreamTrack mediaTrack)
+    : super(TrackSource.microphone, stream, mediaTrack, const AudioCaptureOptions());
+
+  @override
+  Future<void> startCapture() async => throw StateError('capture failed');
 }
 
 class _FakeSender extends Fake implements rtc.RTCRtpSender {}
