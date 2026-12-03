@@ -216,6 +216,17 @@ class EngineClosingEvent with InternalEvent, EngineEvent {
   String toString() => '${runtimeType}()';
 }
 
+/// The engine closed the peer connections of the session, for a full
+/// reconnect that replaces them or for the end of the session. Nothing bound to
+/// their senders and receivers carries media any more.
+@internal
+class EnginePeerConnectionsClosedEvent with InternalEvent, EngineEvent {
+  const EnginePeerConnectionsClosedEvent();
+
+  @override
+  String toString() => '${runtimeType}()';
+}
+
 @internal
 class EngineLocalTrackSubscribedEvent with InternalEvent, EngineEvent {
   final String trackSid;

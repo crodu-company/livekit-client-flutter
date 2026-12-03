@@ -362,6 +362,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
     await runCleanUpStep('dispose subscriber', () => subscriber?.dispose());
     subscriber = null;
+    _peerConnectionsClosed();
 
     await runCleanUpStep('clean up signal client', signalClient.cleanUp);
 
@@ -1381,6 +1382,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
       await subscriber?.dispose();
       subscriber = null;
+      _peerConnectionsClosed();
 
       _reliableDCSub = null;
       _reliableDCPub = null;
@@ -1715,6 +1717,14 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     // this for the end of a session a full reconnect replaces
     _attemptIsFullReconnect = false;
     events.emit(EngineDisconnectedEvent(reason: reason));
+  }
+
+  // The engine holds no peer connection any more: whatever was bound to the
+  // senders and receivers of the closed ones carries no media now. A close
+  // that failed is logged by its step and not retried, the engine has let go
+  // of that peer connection all the same.
+  void _peerConnectionsClosed() {
+    if (publisher == null && subscriber == null) events.emit(const EnginePeerConnectionsClosedEvent());
   }
 
   void setRegionUrlProvider(RegionUrlProvider provider) {
