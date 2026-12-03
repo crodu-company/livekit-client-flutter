@@ -41,10 +41,15 @@ class LocalTrackE2EEResult {
   const LocalTrackE2EEResult({this.state, this.error});
 }
 
+class _LocalTrackEntry {
+  E2EEState? state;
+  Object? error;
+}
+
 class E2EEManager {
   Room? _room;
   final Map<Map<String, String>, FrameCryptor> _frameCryptors = {};
-  final Map<TrackPublication, LocalTrackE2EEResult> _localTrackResults = {};
+  final Map<TrackPublication, _LocalTrackEntry> _localTrackResults = {};
   final BaseKeyProvider _keyProvider;
   final Algorithm _algorithm = Algorithm.kAesGcm;
   DataPacketCryptor? _dataPacketCryptor;
@@ -68,7 +73,8 @@ class E2EEManager {
             return;
           }
           final publication = event.publication;
-          _localTrackResults[publication] = const LocalTrackE2EEResult();
+          final entry = _LocalTrackEntry();
+          _localTrackResults[publication] = entry;
           try {
             // the callback is attached before the cryptor is enabled, so no
             // state reported while it is being set up is lost
@@ -77,13 +83,15 @@ class E2EEManager {
               identity: event.participant.identity,
               sid: event.publication.sid,
               onStateChanged: (trackId, state) {
+                // nothing for a publication withdrawn or set up again since
+                if (!identical(_localTrackResults[publication], entry)) {
+                  return;
+                }
                 if (kDebugMode) {
                   print('Sender::onFrameCryptorStateChanged: $state, trackId:  $trackId');
                 }
                 final e2eeState = _e2eeStateFromFrameCryptoState(state);
-                if (_localTrackResults.containsKey(publication)) {
-                  _localTrackResults[publication] = LocalTrackE2EEResult(state: e2eeState);
-                }
+                entry.state = e2eeState;
                 final participant = event.participant;
                 [event.participant.events, participant.room.events].emit(
                   TrackE2EEStateEvent(
@@ -98,10 +106,7 @@ class E2EEManager {
               await frameCryptor.updateCodec(event.publication.track!.codec!);
             }
           } catch (error) {
-            final result = _localTrackResults[publication];
-            if (result != null) {
-              _localTrackResults[publication] = LocalTrackE2EEResult(state: result.state, error: error);
-            }
+            entry.error = error;
             rethrow;
           }
         })
@@ -164,7 +169,10 @@ class E2EEManager {
   /// Last reported state of the encryptor of a local [publication], kept from
   /// the moment the encryptor is set up until the publication is unpublished.
   /// Null when the publication has no encryptor.
-  LocalTrackE2EEResult? localTrackE2EEResult(TrackPublication publication) => _localTrackResults[publication];
+  LocalTrackE2EEResult? localTrackE2EEResult(TrackPublication publication) {
+    final entry = _localTrackResults[publication];
+    return entry == null ? null : LocalTrackE2EEResult(state: entry.state, error: entry.error);
+  }
 
   Future<void> ratchetKey({String? participantId, int? keyIndex}) async {
     if (participantId != null) {
