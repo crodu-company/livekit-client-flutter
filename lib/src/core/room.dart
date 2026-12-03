@@ -470,6 +470,12 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     })
     ..on<SignalRoomUpdateEvent>((event) async => _applyRoomUpdate(event.room))
     ..on<SignalRemoteMuteTrackEvent>((event) async {
+      // In E2EE rooms only the local user may turn a muted track back on
+      if (!event.muted && e2eeManager != null) {
+        logger.warning('Ignoring remote unmute request for track ${event.sid} in E2EE room');
+        return;
+      }
+
       final publication = localParticipant?.trackPublications[event.sid];
 
       final stopOnMute = switch (publication?.source) {
