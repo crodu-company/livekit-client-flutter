@@ -15,7 +15,9 @@
 // The encryptor of a local publication: its state is kept per publication and
 // sender, so it can be read regardless of when the app starts listening, and a
 // publication withdrawn while its encryptor is being set up leaves nothing
-// behind.
+// behind. An encryptor that was enabled is released only once its track can no
+// longer carry media (its sender removed, its peer connection closed), and it
+// is never disabled.
 
 // ignore_for_file: invalid_use_of_internal_member
 
@@ -29,11 +31,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 
 import 'package:livekit_client/livekit_client.dart';
+import 'package:livekit_client/src/core/transport.dart' show PeerConnectionCreate;
 import 'package:livekit_client/src/extensions.dart';
 import 'package:livekit_client/src/proto/livekit_models.pb.dart' as lk_models;
 import 'package:livekit_client/src/proto/livekit_rtc.pb.dart' as lk_rtc;
 import '../mock/e2e_container.dart';
 import '../mock/e2ee_fake_manager.dart';
+import '../mock/peerconnection_mock.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -234,7 +238,7 @@ void main() {
     expect(stateEvents, isEmpty);
   });
 
-  test('a failure after the factory releases the encryptor and leaves nothing', () async {
+  test('a failure after the factory leaves nothing, its encryptor goes with its track', () async {
     final cryptor = factory.next = _FakeFrameCryptor()
       ..reportOkOnEnable = true
       ..setKeyIndexError = StateError('setKeyIndex failed');
@@ -244,10 +248,17 @@ void main() {
     cryptor.report(rtc.FrameCryptorState.FrameCryptorStateOk);
     await settle();
 
-    expect(cryptor.disposeCount, 1);
-    expect(cryptor.isEnabled, isFalse);
     expect(manager.localTrackE2EEResult(publication), isNull);
     expect(stateEvents, isEmpty, reason: 'an ok reported during the failed setup must not be emitted');
+    expect(cryptor.disposeCount, 0, reason: 'the track is still on its sender');
+    expect(cryptor.disableCount, 0);
+    expect(cryptor.isEnabled, isTrue);
+
+    // unpublished: the sender no longer carries the track
+    emitUnpublished();
+    await settle();
+    expect(cryptor.disposeCount, 1);
+    expect(cryptor.disableCount, 0);
   });
 
   test('a factory failure is recorded until the publication is withdrawn', () async {
@@ -330,30 +341,39 @@ void main() {
     expect(stateEvents, isEmpty);
   });
 
-  test('setup with another room releases each encryptor once', () async {
-    final cryptor = factory.next = _FakeFrameCryptor()
-      ..setKeyIndexGate = Completer<void>()
-      ..setKeyIndexError = StateError('setKeyIndex failed')
-      ..disposeGate = Completer<void>();
+  test(
+    'setup with another room releases the encryptors of the previous one once, after its peer connections',
+    () async {
+      final cryptor = factory.next = _FakeFrameCryptor()
+        ..setKeyIndexGate = Completer<void>()
+        ..setKeyIndexError = StateError('setKeyIndex failed')
+        ..disposeGate = Completer<void>();
 
-    emitPublished();
-    await settle();
-    final other = E2EContainer();
-    addTearDown(other.dispose);
-    final switching = manager.setup(other.room);
-    await settle();
-    // the setup fails while the encryptor is being disposed
-    cryptor.setKeyIndexGate!.complete();
-    await settle();
-    cryptor.disposeGate!.complete();
-    await switching;
-    await settle();
+      emitPublished();
+      await settle();
+      final other = E2EContainer();
+      addTearDown(other.dispose);
+      await manager.setup(other.room);
+      await settle();
+      // the setup fails after the switch
+      cryptor.setKeyIndexGate!.complete();
+      await settle();
+      expect(manager.localTrackE2EEResult(publication), isNull);
+      expect(cryptor.disposeCount, 0, reason: 'the previous room still has its peer connections');
 
-    expect(cryptor.disposeCount, 1);
-    expect(manager.localTrackE2EEResult(publication), isNull);
-  });
+      serverDisconnects(container);
+      await room.events.waitFor<RoomDisconnectedEvent>(duration: const Duration(seconds: 2));
+      await settle();
+      cryptor.disposeGate!.complete();
+      await settle();
 
-  test('publishing again without an unpublish releases the previous result', () async {
+      expect(cryptor.disposeCount, 1);
+      expect(cryptor.disableCount, 0);
+      expect(manager.localTrackE2EEResult(publication), isNull);
+    },
+  );
+
+  test('publishing again without an unpublish drops the previous result, its encryptor goes with its track', () async {
     final oldCryptor = factory.next = _FakeFrameCryptor()..reportOkOnEnable = true;
     emitPublished();
     await settle();
@@ -371,14 +391,47 @@ void main() {
     await settle();
 
     expect(manager.localTrackE2EEResult(oldPublication), isNull);
-    expect(oldCryptor.disposeCount, 1);
+    expect(oldCryptor.disposeCount, 0, reason: 'the peer connection of its sender is still open here');
+    expect(oldCryptor.isEnabled, isTrue);
     final result = manager.localTrackE2EEResult(publication);
     expect(identical(result?.sender, newSender), isTrue);
     expect(result?.state, E2EEState.kOk);
     expect(newCryptor.disposeCount, 0);
+
+    serverDisconnects(container);
+    await room.events.waitFor<RoomDisconnectedEvent>(duration: const Duration(seconds: 2));
+    await settle();
+    expect(oldCryptor.disposeCount, 1);
+    expect(oldCryptor.disableCount, 0);
   });
 
-  test('a publication gone after a reconnect releases its encryptor', () async {
+  test('a publication on its way out keeps its encryptor until it is unpublished', () async {
+    final cryptor = factory.next = _FakeFrameCryptor()..reportOkOnEnable = true;
+    emitPublished();
+    await settle();
+    final leaving = publication;
+
+    // removePublishedTrack() takes it out of the participant first, its track
+    // stays on the sender until removeTrack(); another publication meanwhile
+    room.localParticipant!.trackPublications.remove(leaving.sid);
+    publication = addPublication(sid: 'local_mic_track_sid_2');
+    factory.next = _FakeFrameCryptor();
+    emitPublished();
+    await settle();
+
+    expect(manager.localTrackE2EEResult(leaving), isNull);
+    expect(cryptor.disposeCount, 0);
+    expect(cryptor.disableCount, 0);
+    expect(cryptor.isEnabled, isTrue);
+
+    publication = leaving;
+    emitUnpublished();
+    await settle();
+    expect(cryptor.disposeCount, 1);
+    expect(cryptor.disableCount, 0);
+  });
+
+  test('a publication gone after a reconnect has no result, its encryptor goes with its track', () async {
     final cryptor = factory.next = _FakeFrameCryptor()..reportOkOnEnable = true;
     emitPublished();
     await settle();
@@ -389,7 +442,13 @@ void main() {
     await settle();
 
     expect(manager.localTrackE2EEResult(publication), isNull);
+    expect(cryptor.disposeCount, 0, reason: 'the peer connection of its sender is still open here');
+
+    serverDisconnects(container);
+    await room.events.waitFor<RoomDisconnectedEvent>(duration: const Duration(seconds: 2));
+    await settle();
     expect(cryptor.disposeCount, 1);
+    expect(cryptor.disableCount, 0);
   });
 
   test('a republication that fails leaves no encryptor behind, the room closing releases nothing twice', () async {
@@ -475,6 +534,190 @@ void main() {
     expect(cryptor.disposeCount, 1);
   });
 
+  group('peer connections that may still carry media', () {
+    final log = <String>[];
+    final peerConnections = <_RecordingPeerConnection>[];
+    late E2EContainer recorded;
+    late E2EEManager recordedManager;
+    final uncaught = <Object>[];
+
+    // A room whose peer connections log their close in [log], with the
+    // encryptor of a local publication (its capture fails if published again)
+    // and of a subscribed remote track, both logging their release in [log].
+    Future<(_FakeFrameCryptor sending, _FakeFrameCryptor receiving)> connectRecorded() async {
+      log.clear();
+      peerConnections.clear();
+      uncaught.clear();
+      runZonedGuarded(
+        () => recorded = E2EContainer(peerConnectionCreate: _RecordingPeerConnection.creator(log, peerConnections)),
+        (error, _) => uncaught.add(error),
+      );
+      addTearDown(() => recorded.dispose());
+      await recorded.connectRoom();
+      recordedManager = createManager();
+      await recordedManager.setup(recorded.room);
+
+      final participant = recorded.room.localParticipant!;
+      final localTrack = _FailingCaptureAudioTrack(_FakeMediaStream('mic-stream'), _FakeMediaStreamTrack());
+      localTrack.transceiver = _FakeTransceiver(_FakeSender());
+      final localPublication = LocalTrackPublication<LocalAudioTrack>(
+        participant: participant,
+        info: lk_models.TrackInfo(
+          sid: 'local_mic_track_sid',
+          type: lk_models.TrackType.AUDIO,
+          source: lk_models.TrackSource.MICROPHONE,
+          encryption: lk_models.Encryption_Type.GCM,
+        ),
+        track: localTrack,
+      );
+      participant.addTrackPublication(localPublication);
+      final sending = factory.next = _FakeFrameCryptor(name: 'sending encryptor', log: log)..reportOkOnEnable = true;
+      [participant.events, recorded.room.events].emit(
+        LocalTrackPublishedEvent(participant: participant, publication: localPublication),
+      );
+      await settle();
+      expect(recordedManager.localTrackE2EEResult(localPublication)?.state, E2EEState.kOk);
+
+      await recorded.simulateRemoteParticipantJoin('remote');
+      final remote = recorded.room.remoteParticipants['remote']!;
+      final remoteTrack = RemoteAudioTrack(
+        TrackSource.microphone,
+        _FakeMediaStream('remote-stream'),
+        _FakeMediaStreamTrack(),
+        receiver: _FakeReceiver(),
+      );
+      final remotePublication = RemoteTrackPublication<RemoteAudioTrack>(
+        participant: remote,
+        info: lk_models.TrackInfo(
+          sid: 'remote_mic_track_sid',
+          type: lk_models.TrackType.AUDIO,
+          source: lk_models.TrackSource.MICROPHONE,
+          mimeType: 'audio/opus',
+          encryption: lk_models.Encryption_Type.GCM,
+        ),
+        track: remoteTrack,
+      );
+      remote.addTrackPublication(remotePublication);
+      final receiving = factory.nextReceiver = _FakeFrameCryptor(name: 'receiving decryptor', log: log);
+      [remote.events, recorded.room.events].emit(
+        TrackSubscribedEvent(participant: remote, publication: remotePublication, track: remoteTrack),
+      );
+      await settle();
+      expect(receiving.isEnabled, isTrue);
+      return (sending, receiving);
+    }
+
+    // Every encryptor is released once, never disabled, and only after each of
+    // [closing] logged its close.
+    void expectReleasedAfterClose(List<_FakeFrameCryptor> cryptors, List<_RecordingPeerConnection> closing) {
+      for (final cryptor in cryptors) {
+        expect(cryptor.disableCount, 0, reason: '${cryptor.name} is never disabled');
+        expect(cryptor.disposeCount, 1, reason: '${cryptor.name} is released once');
+      }
+      final closes = [for (final pc in closing) log.indexOf('${pc.id} closed')];
+      expect(closes, everyElement(greaterThanOrEqualTo(0)), reason: 'the old peer connections are closed: $log');
+      final lastClose = closes.reduce((a, b) => a > b ? a : b);
+      for (final cryptor in cryptors) {
+        expect(
+          log.indexOf('${cryptor.name} released'),
+          greaterThan(lastClose),
+          reason: '${cryptor.name} is released after the old peer connections closed: $log',
+        );
+      }
+    }
+
+    test('a default full reconnect releases nothing before the old peer connections are closed', () async {
+      final (sending, receiving) = await connectRecorded();
+      final oldPeerConnections = peerConnections.toList();
+      expect(oldPeerConnections, isNotEmpty);
+
+      // a full reconnect re-joins and publishes the track again, which fails
+      final handlers = recorded.wsConnector.handlers;
+      recorded.engine.fullReconnectOnNext = true;
+      recorded.wsConnector.onDispose();
+      for (var i = 0; i < 200 && identical(recorded.wsConnector.handlers, handlers); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      await recorded.answerJoin();
+      for (var i = 0; i < 200 && uncaught.isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      await settle();
+
+      expect(uncaught, contains(isA<StateError>()), reason: 'the republication failed');
+      expectReleasedAfterClose([sending, receiving], oldPeerConnections);
+    });
+
+    test('disposing the room releases nothing before its peer connections are closed', () async {
+      final (sending, receiving) = await connectRecorded();
+      final oldPeerConnections = peerConnections.toList();
+      // the local publication left the participant without being unpublished
+      recorded.room.localParticipant!.trackPublications.clear();
+
+      await recorded.room.dispose();
+      await settle();
+
+      expectReleasedAfterClose([sending, receiving], oldPeerConnections);
+    });
+
+    test('the room closing releases nothing before its peer connections are closed', () async {
+      final (sending, receiving) = await connectRecorded();
+      final oldPeerConnections = peerConnections.toList();
+      recorded.room.localParticipant!.trackPublications.clear();
+
+      serverDisconnects(recorded);
+      await recorded.room.events.waitFor<RoomDisconnectedEvent>(duration: const Duration(seconds: 2));
+      await settle();
+
+      expectReleasedAfterClose([sending, receiving], oldPeerConnections);
+    });
+  });
+
+  test('an unsubscribed remote track keeps its decryptor until the peer connections are closed', () async {
+    await container.simulateRemoteParticipantJoin('remote');
+    final remote = room.remoteParticipants['remote']!;
+    final remoteTrack = RemoteAudioTrack(
+      TrackSource.microphone,
+      _FakeMediaStream('remote-stream'),
+      _FakeMediaStreamTrack(),
+      receiver: _FakeReceiver(),
+    );
+    final remotePublication = RemoteTrackPublication<RemoteAudioTrack>(
+      participant: remote,
+      info: lk_models.TrackInfo(
+        sid: 'remote_mic_track_sid',
+        type: lk_models.TrackType.AUDIO,
+        source: lk_models.TrackSource.MICROPHONE,
+        mimeType: 'audio/opus',
+        encryption: lk_models.Encryption_Type.GCM,
+      ),
+      track: remoteTrack,
+    );
+    remote.addTrackPublication(remotePublication);
+    final decryptor = factory.nextReceiver = _FakeFrameCryptor();
+    [remote.events, room.events].emit(
+      TrackSubscribedEvent(participant: remote, publication: remotePublication, track: remoteTrack),
+    );
+    await settle();
+    expect(decryptor.isEnabled, isTrue);
+
+    [remote.events, room.events].emit(
+      TrackUnsubscribedEvent(participant: remote, publication: remotePublication, track: remoteTrack),
+    );
+    await settle();
+    decryptor.report(rtc.FrameCryptorState.FrameCryptorStateOk);
+    await settle();
+    expect(decryptor.disposeCount, 0, reason: 'its receiver may still get frames');
+    expect(decryptor.disableCount, 0);
+    expect(stateEvents, isEmpty, reason: 'an unsubscribed track reports nothing more');
+
+    serverDisconnects(container);
+    await room.events.waitFor<RoomDisconnectedEvent>(duration: const Duration(seconds: 2));
+    await settle();
+    expect(decryptor.disposeCount, 1);
+    expect(decryptor.disableCount, 0);
+  });
+
   test('a publication without encryption has no result', () async {
     room.localParticipant!.trackPublications.clear();
     publication = addPublication(encryption: lk_models.Encryption_Type.NONE);
@@ -490,6 +733,7 @@ void main() {
 class _FakeFrameCryptorFactory extends Fake implements rtc.FrameCryptorFactory {
   final senders = <rtc.RTCRtpSender>[];
   _FakeFrameCryptor? next;
+  _FakeFrameCryptor? nextReceiver;
   Completer<void>? gate;
   Object? error;
 
@@ -506,9 +750,25 @@ class _FakeFrameCryptorFactory extends Fake implements rtc.FrameCryptorFactory {
     if (error != null) throw error;
     return next ?? _FakeFrameCryptor();
   }
+
+  @override
+  Future<rtc.FrameCryptor> createFrameCryptorForRtpReceiver({
+    required String participantId,
+    required rtc.RTCRtpReceiver receiver,
+    required rtc.Algorithm algorithm,
+    required rtc.KeyProvider keyProvider,
+  }) async => nextReceiver ?? _FakeFrameCryptor();
 }
 
 class _FakeFrameCryptor extends Fake implements rtc.FrameCryptor {
+  _FakeFrameCryptor({this.name = 'encryptor', this.log});
+
+  final String name;
+
+  /// Where disabling and releasing are logged, in order.
+  final List<String>? log;
+  int disableCount = 0;
+
   @override
   Function(String participantId, rtc.FrameCryptorState state)? onFrameCryptorStateChanged;
 
@@ -531,6 +791,10 @@ class _FakeFrameCryptor extends Fake implements rtc.FrameCryptor {
   Future<bool> setEnabled(bool enabled) async {
     if (enabled) {
       callbackSetBeforeEnable ??= onFrameCryptorStateChanged != null;
+    }
+    if (!enabled) {
+      disableCount++;
+      log?.add('$name disabled');
     }
     final disableError = this.disableError;
     if (!enabled && disableError != null) throw disableError;
@@ -555,6 +819,7 @@ class _FakeFrameCryptor extends Fake implements rtc.FrameCryptor {
   @override
   Future<void> dispose() async {
     disposeCount++;
+    log?.add('$name released');
     await disposeGate?.future;
   }
 }
@@ -568,6 +833,35 @@ class _FailingCaptureAudioTrack extends LocalAudioTrack {
 }
 
 class _FakeSender extends Fake implements rtc.RTCRtpSender {}
+
+class _FakeReceiver extends Fake implements rtc.RTCRtpReceiver {}
+
+/// Logs in [log] when it is closed, once.
+class _RecordingPeerConnection extends MockPeerConnection {
+  _RecordingPeerConnection(this.log) : id = 'peer connection ${_count++}';
+
+  static var _count = 0;
+
+  static PeerConnectionCreate creator(List<String> log, List<_RecordingPeerConnection> created) =>
+      (Map<String, dynamic> configuration, [Map<String, dynamic>? constraints]) async {
+        final pc = _RecordingPeerConnection(log);
+        created.add(pc);
+        return pc;
+      };
+
+  final List<String> log;
+  final String id;
+  var _closed = false;
+
+  @override
+  Future<void> close() async {
+    if (!_closed) {
+      _closed = true;
+      log.add('$id closed');
+    }
+    await super.close();
+  }
+}
 
 class _FakeTransceiver extends Fake implements rtc.RTCRtpTransceiver {
   _FakeTransceiver(this.sender);
