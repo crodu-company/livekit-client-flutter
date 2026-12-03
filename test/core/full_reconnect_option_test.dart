@@ -390,9 +390,11 @@ Future<Object?> _disconnectWithLimit(Room room, Duration limit, List<Object> unc
   final outcome = Completer<Object?>();
   runZonedGuarded(
     () {
-      room.disconnect().then(
-        (_) => outcome.complete(null),
-        onError: (Object error) => outcome.complete(error),
+      unawaited(
+        room.disconnect().then(
+          (_) => outcome.complete(null),
+          onError: (Object error) => outcome.complete(error),
+        ),
       );
     },
     (error, _) => uncaught.add(error),

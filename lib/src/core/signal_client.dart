@@ -238,6 +238,18 @@ class SignalClient extends Disposable with EventsEmittable<SignalEvent> {
     );
   }
 
+  /// Stops listening to connectivity changes until the next [connect].
+  @internal
+  Future<void> stopConnectivityMonitoring() async {
+    final subscription = _connectivitySubscription;
+    _connectivitySubscription = null;
+    await subscription?.cancel();
+  }
+
+  @visibleForTesting
+  set connectivitySubscription(StreamSubscription<List<ConnectivityResult>>? subscription) =>
+      _connectivitySubscription = subscription;
+
   // resets internal state to a re-usable state
   @internal
   Future<void> cleanUp() async {

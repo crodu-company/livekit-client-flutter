@@ -26,6 +26,7 @@ import '../e2ee/e2ee_manager.dart';
 import '../e2ee/options.dart';
 import '../events.dart';
 import '../exceptions.dart';
+import '../exceptions.dart' as exceptions show TimeoutException;
 import '../extensions.dart';
 import '../hardware/hardware.dart';
 import '../internal/events.dart';
@@ -129,6 +130,10 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 
   RegionUrlProvider? _regionUrlProvider;
   String? _regionUrl;
+
+  // The room cleanup in progress: everyone who cleans up the room waits for
+  // this one instead of running another next to it.
+  Future<void>? _cleaningUp;
 
   // Agents
   final Map<String, DateTime> _transcriptionReceivedTimes = {};
@@ -274,6 +279,8 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     @Deprecated('deprecated, please use roomOptions in Room constructor') RoomOptions? roomOptions,
     FastConnectOptions? fastConnectOptions,
   }) async {
+    // the cleanup of the previous session must not reach the new one
+    await _cleaningUp;
     var effectiveRoomOptions = roomOptions ?? this.roomOptions;
     if (lkPlatformIs(PlatformType.web) &&
         (effectiveRoomOptions.networkOptions.certificatePinning?.isEnabled ?? false)) {
@@ -771,21 +778,31 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     final bool isPendingReconnect = engine.isPendingReconnect;
     if (engine.isClosed && !isPendingReconnect && engine.connectionState == ConnectionState.disconnected) {
       logger.warning('Engine is already closed');
+      // the session has ended, its room cleanup may still be running
+      await _cleaningUp;
       return;
     }
     // Listen before disconnecting: when the engine is already ending the
     // session, engine.disconnect() returns after the event has been emitted.
-    final disconnected = isPendingReconnect
+    // The limit counts from when disconnect() starts waiting for the event.
+    final disconnected = Completer<void>();
+    final cancelListen = isPendingReconnect
         ? null
-        : _engineListener.waitFor<EngineDisconnectedEvent>(duration: const Duration(seconds: 10));
+        : _engineListener.on<EngineDisconnectedEvent>((_) {
+            if (!disconnected.isCompleted) disconnected.complete();
+          });
     try {
       await engine.disconnect();
-    } catch (_) {
-      disconnected?.ignore();
-      rethrow;
+      if (cancelListen != null) {
+        await disconnected.future.timeout(
+          const Duration(seconds: 10),
+          onTimeout: () => throw exceptions.TimeoutException(),
+        );
+      }
+    } finally {
+      await cancelListen?.call();
+      await _cleanUp();
     }
-    await disconnected;
-    await _cleanUp();
   }
 
   Future<void> setE2EEEnabled(bool enabled) async {
@@ -1103,8 +1120,27 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 }
 
 extension RoomPrivateMethods on Room {
-  // resets internal state to a re-usable state
+  // resets internal state to a re-usable state, one cleanup at a time
   Future<void> _cleanUp({bool disposeLocalParticipant = true}) async {
+    final running = _cleaningUp;
+    if (running != null) {
+      await running;
+      // the cleanup in progress may have kept the local participant
+      if (disposeLocalParticipant && _localParticipant != null) {
+        await _localParticipant?.dispose();
+        _localParticipant = null;
+      }
+      return;
+    }
+    final cleaning = _cleaningUp = _cleanUpOnce(disposeLocalParticipant: disposeLocalParticipant);
+    try {
+      await cleaning;
+    } finally {
+      if (identical(_cleaningUp, cleaning)) _cleaningUp = null;
+    }
+  }
+
+  Future<void> _cleanUpOnce({required bool disposeLocalParticipant}) async {
     logger.fine('[${objectId}] cleanUp()');
 
     // clean up RemoteParticipants

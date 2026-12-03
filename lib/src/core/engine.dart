@@ -143,6 +143,10 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
   // Shared with disconnect() so the session ends with one EngineDisconnectedEvent.
   Future<void>? _closing;
 
+  // Completed by _close(): a connect() still waiting for the session stops
+  // waiting and leaves the disconnect to _close().
+  Completer<void>? _sessionClosed;
+
   bool get isPendingReconnect => _reconnectStart != null && _reconnectTimeout != null;
 
   final int _reconnectCount = defaultRetryDelaysInMs.length;
@@ -254,6 +258,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     //reset state
     _isClosed = false;
     _closing = null;
+    final sessionClosed = _sessionClosed = Completer<void>();
 
     try {
       // wait for socket to connect rtc server
@@ -265,7 +270,8 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       );
 
       // wait for join response
-      await events.waitFor<EngineJoinResponseEvent>(
+      await _waitForUnlessClosed<EngineJoinResponseEvent>(
+        sessionClosed,
         duration: this.connectOptions.timeouts.connection,
         onTimeout: () => throw ConnectException(
           'Timed out waiting for SignalJoinResponseEvent',
@@ -276,7 +282,8 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       logger.fine('Waiting for engine to connect...');
 
       // wait until primary pc is connected
-      await events.waitFor<EnginePeerStateUpdatedEvent>(
+      await _waitForUnlessClosed<EnginePeerStateUpdatedEvent>(
+        sessionClosed,
         filter: (event) => event.isPrimary && event.state.isConnected(),
         duration: this.connectOptions.timeouts.connection,
         onTimeout: () => throw MediaConnectException(
@@ -289,8 +296,9 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
       // during a reconnect this connect() runs inside restartConnection and
       // attemptReconnect owns disconnect emission, emitting here as well
-      // would produce two events for one failure
-      if (!_isReconnecting && !_attemptingReconnect) {
+      // would produce two events for one failure; a session that _close()
+      // ended has had its one disconnect already
+      if (!_isReconnecting && !_attemptingReconnect && !sessionClosed.isCompleted) {
         events.emit(
           EngineDisconnectedEvent(
             reason: error is CertificatePinningException
@@ -300,6 +308,35 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
         );
       }
       rethrow;
+    }
+  }
+
+  /// [EventsListenable.waitFor] that also ends, with a [MediaConnectException],
+  /// once [sessionClosed] completes. Until then it is the same wait.
+  Future<E> _waitForUnlessClosed<E>(
+    Completer<void> sessionClosed, {
+    required Duration duration,
+    bool Function(E)? filter,
+    required FutureOr<E> Function() onTimeout,
+  }) async {
+    final completer = Completer<E>();
+    final cancel = events.on<E>(
+      (event) {
+        if (!completer.isCompleted) completer.complete(event);
+      },
+      filter: filter,
+    );
+    unawaited(
+      sessionClosed.future.then((_) {
+        if (!completer.isCompleted) {
+          completer.completeError(MediaConnectException('The session ended while connecting'));
+        }
+      }),
+    );
+    try {
+      return await completer.future.timeout(duration, onTimeout: onTimeout);
+    } finally {
+      await cancel();
     }
   }
 
@@ -1658,7 +1695,12 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     _isClosed = true;
     return _closing ??= () async {
       events.emit(EngineClosingEvent());
+      // a connect() still waiting for this session stops waiting
+      final sessionClosed = _sessionClosed;
+      if (sessionClosed != null && !sessionClosed.isCompleted) sessionClosed.complete();
       await cleanUp();
+      // cleanUp() keeps it for a reconnect, the session that ends here has none
+      await signalClient.stopConnectivityMonitoring();
       events.emit(EngineDisconnectedEvent(reason: reason));
     }();
   }
