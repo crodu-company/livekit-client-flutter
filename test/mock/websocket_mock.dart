@@ -27,6 +27,9 @@ class MockWebSocketConnector {
   NetworkOptions? networkOptions;
   Object? connectError;
 
+  /// The socket of the last connection.
+  MockWebSocket? socket;
+
   WebSocketOnData get onData => handlers!.onData!;
 
   WebSocketOnDispose get onDispose => handlers!.onDispose!;
@@ -49,6 +52,6 @@ class MockWebSocketConnector {
     }
 
     handlers = options;
-    return MockWebSocket();
+    return socket = MockWebSocket();
   }
 }

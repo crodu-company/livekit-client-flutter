@@ -21,12 +21,14 @@ library;
 
 import 'dart:async';
 
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 
 import 'package:livekit_client/livekit_client.dart';
 import 'package:livekit_client/src/core/engine.dart';
 import 'package:livekit_client/src/core/transport.dart' show PeerConnectionCreate;
+import 'package:livekit_client/src/exceptions.dart' as lk_exceptions show TimeoutException;
 import 'package:livekit_client/src/internal/events.dart';
 import 'package:livekit_client/src/proto/livekit_models.pb.dart' as lk_models;
 import 'package:livekit_client/src/proto/livekit_rtc.pb.dart' as lk_rtc;
@@ -240,6 +242,95 @@ void main() {
       expect(roomEvents.whereType<RoomDisconnectedEvent>(), hasLength(1));
     });
 
+    test('a connect() the close ends returns once the session is torn down', () async {
+      resetMockDataChannels();
+      container = E2EContainer(
+        roomOptions: const RoomOptions(allowFullReconnect: false),
+        peerConnectionCreate: _SlowClosePeerConnection.create,
+      );
+      room = container.room;
+      engine = container.engine;
+      roomEvents.clear();
+      engineEvents.clear();
+      room.events.listen(roomEvents.add);
+      engine.events.listen(engineEvents.add);
+      final closeGate = _SlowClosePeerConnection.closeGate = Completer<void>();
+      addTearDown(() => _SlowClosePeerConnection.closeGate = null);
+
+      var failed = false;
+      final connecting = room
+          .connect(exampleUri, token, connectOptions: const ConnectOptions(timeouts: _twoSecondTimeouts))
+          .then<void>((_) {}, onError: (Object _) => failed = true);
+      // the server answers the join, the primary peer connection then fails
+      await Future<void>.delayed(const Duration(milliseconds: 1));
+      container.wsConnector.onData(joinResponse.writeToBuffer());
+      for (var i = 0; i < 100 && engine.subscriber == null; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      (engine.subscriber!.pc as MockPeerConnection).connectionState =
+          rtc.RTCPeerConnectionState.RTCPeerConnectionStateFailed;
+      await settle();
+      expect(engine.isClosed, isTrue, reason: 'the close has started');
+      expect(failed, isFalse, reason: 'the peer connections of the session are still closing');
+
+      closeGate.complete();
+      await connecting.timeout(const Duration(seconds: 2));
+      expect(failed, isTrue);
+
+      // the app retries right away: the new session must survive the old one
+      final handlers = container.wsConnector.handlers;
+      final retrying = room.connect(exampleUri, token);
+      await _awaitNewSocket(container, handlers);
+      await container.answerJoin();
+      await retrying.timeout(const Duration(seconds: 2));
+      await settle();
+
+      expect(room.connectionState, ConnectionState.connected);
+      expect(engine.isClosed, isFalse);
+      expect(roomEvents.whereType<RoomDisconnectedEvent>(), hasLength(1));
+      expect(engineEvents.whereType<EngineDisconnectedEvent>(), hasLength(1));
+    });
+
+    test('disconnect() while the close stops the signal waits for the close and the room cleanup', () async {
+      await connect();
+      final mediaTrack = _addLocalTrack(room, stopGate: Completer<void>()..complete());
+      final cancelGate = Completer<void>();
+      container.client.connectivitySubscription = _GatedSubscription(cancelGate);
+
+      engine.fullReconnectOnNext = true;
+      unawaited(engine.attemptReconnect(ClientDisconnectReason.reconnectRetry));
+      await settle();
+      expect(engine.connectionState, ConnectionState.disconnected, reason: 'the signal is already closed');
+      var disconnected = false;
+      final disconnecting = room.disconnect().then((_) => disconnected = true);
+      await settle();
+      expect(disconnected, isFalse, reason: 'the close has not finished');
+
+      cancelGate.complete();
+      await disconnecting.timeout(const Duration(seconds: 2));
+      expect(mediaTrack.stopStarted, isTrue, reason: 'disconnect() returns after the room cleanup');
+      expect(room.localParticipant?.trackPublications, anyOf(isNull, isEmpty));
+      await settle();
+      expectSingleLossDisconnect();
+    });
+
+    test('a track that fails to stop does not keep the close from ending the session', () async {
+      await connect();
+      final failing = _addLocalTrack(room, stopGate: Completer<void>()..complete(), stopError: StateError('stop'));
+      final other = _addLocalTrack(room, stopGate: Completer<void>()..complete(), sid: 'local_mic_track_sid_2');
+      final socket = container.wsConnector.socket!;
+
+      engine.fullReconnectOnNext = true;
+      unawaited(engine.attemptReconnect(ClientDisconnectReason.reconnectRetry));
+      await room.events.waitFor<RoomDisconnectedEvent>(duration: const Duration(seconds: 2));
+      await settle();
+
+      expect(failing.stopStarted, isTrue);
+      expect(other.stopStarted, isTrue, reason: 'the other track is stopped all the same');
+      expect(socket.isDisposed, isTrue, reason: 'the signal connection is closed');
+      expectSingleLossDisconnect();
+    });
+
     test('disconnect() counts its limit from when it starts waiting', () async {
       await connect(peerConnectionCreate: _SlowClosePeerConnection.create);
       final closeGate = _SlowClosePeerConnection.closeGate = Completer<void>();
@@ -362,6 +453,35 @@ void main() {
       expect(uncaught, isEmpty);
       expect(container.room.localParticipant, isNull, reason: 'the room cleanup ran');
     });
+
+    test('a track that fails to stop after the limit keeps the timeout and closes the socket', () async {
+      resetMockDataChannels();
+      final container = E2EContainer();
+      addTearDown(container.dispose);
+      await container.connectRoom();
+      final failing = _addLocalTrack(
+        container.room,
+        stopGate: Completer<void>()..complete(),
+        stopError: StateError('stop'),
+      );
+      final other = _addLocalTrack(
+        container.room,
+        stopGate: Completer<void>()..complete(),
+        sid: 'local_mic_track_sid_2',
+      );
+      final socket = container.wsConnector.socket!;
+
+      final uncaught = <Object>[];
+      final error = await _disconnectWithLimit(container.room, const Duration(milliseconds: 100), uncaught);
+
+      expect(error, isA<lk_exceptions.TimeoutException>(), reason: 'the caller gets the timeout, not the stop failure');
+      expect(uncaught, isEmpty);
+      expect(failing.stopStarted, isTrue);
+      expect(other.stopStarted, isTrue, reason: 'the other track is stopped all the same');
+      expect(socket.isDisposed, isTrue, reason: 'the signal connection is closed');
+      expect(container.engine.connectionState, ConnectionState.disconnected);
+      expect(container.room.localParticipant, isNull, reason: 'the room cleanup ran to the end');
+    });
   });
 }
 
@@ -407,21 +527,25 @@ Future<Object?> _disconnectWithLimit(Room room, Duration limit, List<Object> unc
 }
 
 /// A published microphone track whose capture stops only once [stopGate]
-/// completes.
-_FakeMediaStreamTrack _addLocalTrack(Room room, {required Completer<void> stopGate}) {
+/// completes. With [stopError], stopping the track then fails with it.
+_FakeMediaStreamTrack _addLocalTrack(
+  Room room, {
+  required Completer<void> stopGate,
+  Object? stopError,
+  String sid = 'local_mic_track_sid',
+}) {
   final mediaTrack = _FakeMediaStreamTrack(stopGate);
-  final track = LocalAudioTrack(
-    TrackSource.microphone,
+  final track = _FakeLocalAudioTrack(
     _FakeMediaStream('mic-stream'),
     mediaTrack,
-    const AudioCaptureOptions(),
+    stopError: stopError,
   );
   final participant = room.localParticipant!;
   participant.addTrackPublication(
     LocalTrackPublication<LocalAudioTrack>(
       participant: participant,
       info: lk_models.TrackInfo(
-        sid: 'local_mic_track_sid',
+        sid: sid,
         type: lk_models.TrackType.AUDIO,
         source: lk_models.TrackSource.MICROPHONE,
       ),
@@ -429,6 +553,31 @@ _FakeMediaStreamTrack _addLocalTrack(Room room, {required Completer<void> stopGa
     ),
   );
   return mediaTrack;
+}
+
+class _FakeLocalAudioTrack extends LocalAudioTrack {
+  _FakeLocalAudioTrack(rtc.MediaStream stream, rtc.MediaStreamTrack mediaTrack, {this.stopError})
+    : super(TrackSource.microphone, stream, mediaTrack, const AudioCaptureOptions());
+
+  final Object? stopError;
+
+  @override
+  Future<bool> stop() async {
+    final stopped = await super.stop();
+    final error = stopError;
+    if (error != null) throw error;
+    return stopped;
+  }
+}
+
+/// A connectivity subscription that is cancelled only once [gate] completes.
+class _GatedSubscription extends Fake implements StreamSubscription<List<ConnectivityResult>> {
+  _GatedSubscription(this.gate);
+
+  final Completer<void> gate;
+
+  @override
+  Future<void> cancel() => gate.future;
 }
 
 class _SlowClosePeerConnection extends MockPeerConnection {
