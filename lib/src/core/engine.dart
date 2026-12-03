@@ -139,13 +139,15 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
   bool get isClosed => _isClosed;
 
-  // Teardown of a session that ended because a full reconnect is not allowed.
-  // Shared with disconnect() so the session ends with one EngineDisconnectedEvent.
-  // Completes once the engine is cleaned up and the event has been emitted.
+  // Teardown of the session the engine is ending. Every end of a session goes
+  // through it (a full reconnect that is not allowed, the retry limit, a resume
+  // that cannot be retried, a failed join, disconnect()), so a session ends
+  // with one EngineDisconnectedEvent. Completes once the engine is cleaned up
+  // and the event has been emitted.
   Future<void>? _closing;
 
-  /// Called as soon as the engine starts ending a session on its own, with the
-  /// Future of that teardown, so the room can tie its cleanup to it.
+  /// Called as soon as the engine starts ending a session, with the Future of
+  /// that teardown, so the room can tie its cleanup to it.
   @internal
   void Function(Future<void> closing)? onClosing;
 
@@ -304,20 +306,18 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       logger.fine('Connect Error $error');
 
       // during a reconnect this connect() runs inside restartConnection and
-      // attemptReconnect owns disconnect emission, emitting here as well
-      // would produce two events for one failure; a session that _close()
-      // ended has had its one disconnect already
-      if (!_isReconnecting && !_attemptingReconnect && !sessionClosed.isCompleted) {
-        events.emit(
-          EngineDisconnectedEvent(
-            reason: error is CertificatePinningException
-                ? DisconnectReason.signalingConnectionFailure
-                : DisconnectReason.joinFailure,
-          ),
+      // attemptReconnect owns the end of the session; otherwise the failed join
+      // ends it, or joins the end that _close() already started
+      if (!_isReconnecting && !_attemptingReconnect) {
+        await _close(
+          error is CertificatePinningException
+              ? DisconnectReason.signalingConnectionFailure
+              : DisconnectReason.joinFailure,
         );
+      } else if (sessionClosed.isCompleted) {
+        // the session _close() ended: return once it is torn down
+        await _closing;
       }
-      // the session _close() ended: return once it is torn down
-      if (sessionClosed.isCompleted) await _closing;
       rethrow;
     }
   }
@@ -1152,14 +1152,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
     if (_reconnectAttempts >= _reconnectCount) {
       logger.fine('reconnectAttempts exceeded, disconnecting...');
-      _isClosed = true;
-      await cleanUp();
-
-      events.emit(
-        EngineDisconnectedEvent(
-          reason: DisconnectReason.reconnectAttemptsExceeded,
-        ),
-      );
+      await _close(DisconnectReason.reconnectAttemptsExceeded);
       return;
     }
 
@@ -1277,16 +1270,10 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
         unawaited(handleReconnect(ClientDisconnectReason.reconnectRetry));
       } else {
         logger.fine('attemptReconnect: disconnecting...');
-        // clean up before emitting, room's EngineDisconnectedEvent handler
-        // drops the event while fullReconnectOnNext is still true and
-        // cleanUp() is what resets it
-        await cleanUp();
-        events.emit(
-          EngineDisconnectedEvent(
-            reason: e is CertificatePinningException
-                ? DisconnectReason.signalingConnectionFailure
-                : DisconnectReason.disconnected,
-          ),
+        await _close(
+          e is CertificatePinningException
+              ? DisconnectReason.signalingConnectionFailure
+              : DisconnectReason.disconnected,
         );
       }
     } finally {
@@ -1688,39 +1675,45 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       // the session is already ending, wait for that instead of ending it twice
       return closing;
     }
-    events.emit(EngineClosingEvent());
     if (connectionState == ConnectionState.connected) {
+      events.emit(EngineClosingEvent());
+      // the session ends once the server answers the leave
       await signalClient.sendLeave();
-    } else {
-      if (isPendingReconnect) {
-        logger.fine('disconnect: Cancel the reconnection processing!');
-        await runCleanUpStep('clean up signal client', signalClient.cleanUp);
-        await runCleanUpStep('cancel signal listeners', _signalListener.cancelAll);
-        _clearPendingReconnect();
-      }
-      await cleanUp();
-      events.emit(EngineDisconnectedEvent(reason: reason));
+      return;
     }
+    // no await before _close(): an end the engine starts meanwhile is shared
+    await _close(reason, cancelPendingReconnect: isPendingReconnect);
   }
 
-  Future<void> _close(DisconnectReason reason) {
+  /// Ends the session, or returns the end already running: the one way a
+  /// session ends, with one EngineDisconnectedEvent.
+  Future<void> _close(DisconnectReason reason, {bool cancelPendingReconnect = false}) {
     _isClosed = true;
     final running = _closing;
     if (running != null) return running;
-    final closing = _closing = _endSession(reason);
+    final closing = _closing = _endSession(reason, cancelPendingReconnect: cancelPendingReconnect);
     // before anything of the session is torn down
     onClosing?.call(closing);
     return closing;
   }
 
-  Future<void> _endSession(DisconnectReason reason) async {
+  Future<void> _endSession(DisconnectReason reason, {required bool cancelPendingReconnect}) async {
     events.emit(EngineClosingEvent());
     // a connect() still waiting for this session stops waiting
     final sessionClosed = _sessionClosed;
     if (sessionClosed != null && !sessionClosed.isCompleted) sessionClosed.complete();
+    if (cancelPendingReconnect) {
+      logger.fine('disconnect: Cancel the reconnection processing!');
+      await runCleanUpStep('clean up signal client', signalClient.cleanUp);
+      await runCleanUpStep('cancel signal listeners', _signalListener.cancelAll);
+      _clearPendingReconnect();
+    }
     await cleanUp();
     // cleanUp() keeps it for a reconnect, the session that ends here has none
     await runCleanUpStep('stop connectivity monitoring', signalClient.stopConnectivityMonitoring);
+    // no attempt goes on with a session that ended: the room must not take
+    // this for the end of a session a full reconnect replaces
+    _attemptIsFullReconnect = false;
     events.emit(EngineDisconnectedEvent(reason: reason));
   }
 
@@ -1903,12 +1896,34 @@ Future<String?> getConnectedAddress(rtc.RTCPeerConnection pc) async {
   return candidates[selectedID];
 }
 
-/// Runs one step of a cleanup. A failure is logged and does not keep the steps
-/// after it from running.
+/// How long the room cleanup waits for one step that may hang, such as
+/// stopping a track whose native stop() never returns.
 @internal
-Future<void> runCleanUpStep(String step, FutureOr<void> Function() run) async {
+const cleanUpStepTimeout = Duration(seconds: 5);
+
+/// Runs one step of a cleanup. A failure is logged and does not keep the steps
+/// after it from running. With [timeout], the cleanup goes on once it is up
+/// and the step finishes on its own; a later failure of it is logged too.
+@internal
+Future<void> runCleanUpStep(String step, FutureOr<void> Function() run, {Duration? timeout}) async {
   try {
-    await run();
+    final running = Future<void>.sync(run);
+    if (timeout == null) {
+      await running;
+      return;
+    }
+    await running.timeout(
+      timeout,
+      onTimeout: () {
+        logger.warning('cleanUp: $step did not finish within $timeout, going on without it');
+        unawaited(
+          running.catchError(
+            (Object error, StackTrace stackTrace) =>
+                logger.warning('cleanUp: $step failed late: $error', error, stackTrace),
+          ),
+        );
+      },
+    );
   } catch (error, stackTrace) {
     logger.warning('cleanUp: $step failed: $error', error, stackTrace);
   }

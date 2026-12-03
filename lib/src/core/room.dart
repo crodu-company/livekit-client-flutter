@@ -385,6 +385,8 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
         }
         if (nextUrl != null) {
           logger.fine('Initial connection failed with ConnectionError: $e. Retrying with another region: ${nextUrl}');
+          // the failed attempt ended its session, its cleanup must not reach the next one
+          await _cleaningUp;
           await engine.connect(
             nextUrl,
             token,
@@ -1163,17 +1165,16 @@ extension RoomPrivateMethods on Room {
     }
   }
 
+  // The local capture stops first and the transport closes next: a remote
+  // track, or any other step, that does not finish keeps neither from
+  // happening. A step that may hang waits up to cleanUpStepTimeout.
   Future<void> _cleanUpOnce({required bool disposeLocalParticipant}) async {
     logger.fine('[${objectId}] cleanUp()');
 
-    // clean up RemoteParticipants
+    // the remote participants leave the room now, their tracks are removed
+    // once the transport is closed
     final participants = _remoteParticipants.toList();
     _remoteParticipants.clear();
-    for (final participant in participants) {
-      await runCleanUpStep('remove remote tracks', () => participant.removeAllPublishedTracks(notify: false));
-      // RemoteParticipant is responsible for disposing resources
-      await runCleanUpStep('dispose remote participant', participant.dispose);
-    }
     _pendingTrackQueue.clear();
 
     // clean up LocalParticipant, each track on its own: one that fails to stop
@@ -1181,22 +1182,39 @@ extension RoomPrivateMethods on Room {
     final localParticipant = this.localParticipant;
     if (localParticipant != null) {
       for (final trackSid in localParticipant.trackPublications.keys.toList()) {
-        await runCleanUpStep('unpublish local track', () => localParticipant.removePublishedTrack(trackSid));
+        await runCleanUpStep(
+          'unpublish local track',
+          () => localParticipant.removePublishedTrack(trackSid),
+          timeout: cleanUpStepTimeout,
+        );
       }
       if (disposeLocalParticipant) {
-        await runCleanUpStep('dispose local participant', localParticipant.dispose);
+        await runCleanUpStep('dispose local participant', localParticipant.dispose, timeout: cleanUpStepTimeout);
         _localParticipant = null;
       }
     }
 
-    _activeSpeakers.clear();
+    await runCleanUpStep('reset pre-connect audio buffer', preConnectAudioBuffer.reset, timeout: cleanUpStepTimeout);
 
-    await runCleanUpStep('reset pre-connect audio buffer', preConnectAudioBuffer.reset);
-
-    // clean up engine
+    // clean up engine: the peer connections and the signal connection close.
+    // Not limited: a new session starts only after it, and whatever is bound
+    // to the peer connections is released only once they are closed.
     await engine.cleanUp();
 
-    await runCleanUpStep('stop native audio', NativeAudioManagement.stop);
+    // clean up RemoteParticipants
+    for (final participant in participants) {
+      await runCleanUpStep(
+        'remove remote tracks',
+        () => participant.removeAllPublishedTracks(notify: false),
+        timeout: cleanUpStepTimeout,
+      );
+      // RemoteParticipant is responsible for disposing resources
+      await runCleanUpStep('dispose remote participant', participant.dispose, timeout: cleanUpStepTimeout);
+    }
+
+    _activeSpeakers.clear();
+
+    await runCleanUpStep('stop native audio', NativeAudioManagement.stop, timeout: cleanUpStepTimeout);
 
     // reset params
     _roomInfo = null;
