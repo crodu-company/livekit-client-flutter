@@ -76,8 +76,9 @@ class E2EEManager {
   }
 
   /// The encryptor result of a local [publication], or null when it is not
-  /// encrypted, its encryptor is not being set up yet, or it is no longer one
-  /// of its participant's publications.
+  /// encrypted, its encryptor is not being set up yet, it is no longer one of
+  /// its participant's publications, or its encryptor was released with the
+  /// session (a full reconnect, the room closing).
   LocalTrackE2EEResult? localTrackE2EEResult(LocalTrackPublication publication) =>
       _isPublished(publication) ? _localTrackResults[publication] : null;
 
@@ -111,6 +112,16 @@ class E2EEManager {
           // a full reconnect may not have published every track again
           await _releaseWithdrawnResults();
         })
+        ..on<RoomReconnectingEvent>((_) async {
+          // A full reconnect replaces every sender and receiver: their
+          // encryptors go now, whether or not republishing succeeds.
+          await _releaseAll();
+        })
+        ..on<RoomDisconnectedEvent>((_) async {
+          // nothing set up for the session outlives it, whatever the
+          // publications still say
+          await _releaseAll();
+        })
         ..on<TrackSubscribedEvent>((event) async {
           final codec = event.publication.mimeType.split('/')[1];
           if (event.publication.encryptionType == EncryptionType.kNone || isAV1Codec(codec)) {
@@ -142,6 +153,9 @@ class E2EEManager {
         ..on<TrackUnsubscribedEvent>((event) async {
           await _releaseFrameCryptorsOf(event.participant.identity, event.publication.sid);
         });
+      room.onDispose(() async {
+        if (identical(_room, room)) await _releaseAll();
+      });
       _dataPacketCryptor ??= await dataPacketCryptorFactory.createDataPacketCryptor(
         algorithm: _algorithm,
         keyProvider: _keyProvider.keyProvider,
@@ -163,14 +177,7 @@ class E2EEManager {
     await _listener?.cancelAll();
     await _listener?.dispose();
     _listener = null;
-    _localTrackResults.clear();
-    // taken out of the map before they are released: a setup still running
-    // finds nothing to release
-    final frameCryptors = _frameCryptors.values.toList();
-    _frameCryptors.clear();
-    for (final frameCryptor in frameCryptors) {
-      await _releaseFrameCryptor(frameCryptor);
-    }
+    await _releaseAll();
 
     await _dataPacketCryptor?.dispose();
     _dataPacketCryptor = null;
@@ -268,6 +275,18 @@ class E2EEManager {
         state: state,
       ),
     );
+  }
+
+  /// Releases every encryptor and drops every local result. They are taken out
+  /// of the map before they are released: a setup still running finds nothing
+  /// to release and releases its own.
+  Future<void> _releaseAll() async {
+    _localTrackResults.clear();
+    final frameCryptors = _frameCryptors.values.toList();
+    _frameCryptors.clear();
+    for (final frameCryptor in frameCryptors) {
+      await _releaseFrameCryptor(frameCryptor);
+    }
   }
 
   /// Releases the encryptors of the track [sid] of [identity].
