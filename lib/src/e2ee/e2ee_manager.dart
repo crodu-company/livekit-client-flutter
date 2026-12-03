@@ -14,7 +14,7 @@
 
 import 'dart:typed_data' show Uint8List;
 
-import 'package:flutter/foundation.dart' show kDebugMode, kIsWeb;
+import 'package:flutter/foundation.dart' show kDebugMode, kIsWeb, visibleForTesting;
 
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
@@ -23,23 +23,57 @@ import '../events.dart';
 import '../extensions.dart';
 import '../logger.dart';
 import '../managers/event.dart';
+import '../publication/local.dart';
 import '../utils.dart';
 import 'events.dart';
 import 'key_provider.dart';
 import 'options.dart';
 
+/// The encryptor of a local publication, bound to the sender it was set up
+/// on. Kept by [E2EEManager] until the publication is unpublished, so its
+/// state can be read whether or not [TrackE2EEStateEvent] was observed.
+class LocalTrackE2EEResult {
+  LocalTrackE2EEResult._(this.publication, this.sender);
+
+  final LocalTrackPublication publication;
+
+  /// The sender the encryptor was created for.
+  final RTCRtpSender sender;
+
+  E2EEState? _state;
+  Object? _error;
+  bool _ready = false;
+
+  /// The last state reported by the encryptor. Null until the encryptor is
+  /// set up and has reported a state.
+  E2EEState? get state => _ready ? _state : null;
+
+  /// Why the encryptor could not be created, if it could not.
+  Object? get error => _error;
+}
+
 class E2EEManager {
   Room? _room;
   final Map<Map<String, String>, FrameCryptor> _frameCryptors = {};
+  final Map<LocalTrackPublication, LocalTrackE2EEResult> _localTrackResults = Map.identity();
   final BaseKeyProvider _keyProvider;
+  final FrameCryptorFactory _frameCryptorFactory;
   final Algorithm _algorithm = Algorithm.kAesGcm;
   DataPacketCryptor? _dataPacketCryptor;
   bool _enabled = true;
   bool _encryptionEnabled = false;
   EventsListener<RoomEvent>? _listener;
-  E2EEManager(this._keyProvider, {bool dcEncryptionEnabled = false}) {
+  E2EEManager(
+    this._keyProvider, {
+    bool dcEncryptionEnabled = false,
+    @visibleForTesting FrameCryptorFactory? cryptorFactory,
+  }) : _frameCryptorFactory = cryptorFactory ?? frameCryptorFactory {
     _encryptionEnabled = dcEncryptionEnabled;
   }
+
+  /// The encryptor result of a local [publication], or null when it is not
+  /// encrypted, its encryptor is not being set up yet, or it was unpublished.
+  LocalTrackE2EEResult? localTrackE2EEResult(LocalTrackPublication publication) => _localTrackResults[publication];
 
   Future<void> setup(Room room) async {
     if (_room != room) {
@@ -53,29 +87,10 @@ class E2EEManager {
             // no need to setup frame cryptor
             return;
           }
-          final frameCryptor = await _addRtpSender(
-            sender: event.publication.track!.sender!,
-            identity: event.participant.identity,
-            sid: event.publication.sid,
-          );
-          if (kIsWeb && event.publication.track!.codec != null) {
-            await frameCryptor.updateCodec(event.publication.track!.codec!);
-          }
-          frameCryptor.onFrameCryptorStateChanged = (trackId, state) {
-            if (kDebugMode) {
-              print('Sender::onFrameCryptorStateChanged: $state, trackId:  $trackId');
-            }
-            final participant = event.participant;
-            [event.participant.events, participant.room.events].emit(
-              TrackE2EEStateEvent(
-                participant: participant,
-                publication: event.publication,
-                state: _e2eeStateFromFrameCryptoState(state),
-              ),
-            );
-          };
+          await _addLocalTrackSender(event);
         })
         ..on<LocalTrackUnpublishedEvent>((event) async {
+          _localTrackResults.remove(event.publication);
           for (var key in _frameCryptors.keys.toList()) {
             if (key.keys.first == event.participant.identity && key.values.first == event.publication.sid) {
               final frameCryptor = _frameCryptors.remove(key);
@@ -146,27 +161,110 @@ class E2EEManager {
       await frameCryptor.dispose();
     }
     _frameCryptors.clear();
+    _localTrackResults.clear();
 
     await _dataPacketCryptor?.dispose();
     _dataPacketCryptor = null;
   }
 
-  Future<FrameCryptor> _addRtpSender({
-    required RTCRtpSender sender,
-    required String identity,
-    required String sid,
-  }) async {
-    final frameCryptor = await frameCryptorFactory.createFrameCryptorForRtpSender(
-      participantId: identity,
-      sender: sender,
-      algorithm: _algorithm,
-      keyProvider: _keyProvider.keyProvider,
+  Future<void> _addLocalTrackSender(LocalTrackPublishedEvent event) async {
+    final participant = event.participant;
+    final publication = event.publication;
+    final identity = participant.identity;
+    // Read the sender once: the encryptor and its result belong to this sender
+    // even if the track moves to another one while the setup runs.
+    final sender = publication.track!.sender!;
+    final result = LocalTrackE2EEResult._(publication, sender);
+    _localTrackResults[publication] = result;
+    // False once the publication was unpublished or the manager cleaned up.
+    bool isCurrent() => identical(_localTrackResults[publication], result);
+
+    final FrameCryptor frameCryptor;
+    try {
+      frameCryptor = await _frameCryptorFactory.createFrameCryptorForRtpSender(
+        participantId: identity,
+        sender: sender,
+        algorithm: _algorithm,
+        keyProvider: _keyProvider.keyProvider,
+      );
+    } catch (error) {
+      logger.warning('_addLocalTrackSender: failed to create frame cryptor: $error');
+      if (isCurrent()) result._error = error;
+      return;
+    }
+
+    // Attach the callback before the encryptor is enabled so no state is lost.
+    // States are recorded right away but emitted only once the setup completed.
+    frameCryptor.onFrameCryptorStateChanged = (trackId, state) {
+      if (kDebugMode) {
+        print('Sender::onFrameCryptorStateChanged: $state, trackId:  $trackId');
+      }
+      if (!isCurrent()) return;
+      result._state = _e2eeStateFromFrameCryptoState(state);
+      if (result._ready) _emitLocalTrackState(event, result._state!);
+    };
+
+    if (!isCurrent()) {
+      await _releaseFrameCryptor(frameCryptor);
+      return;
+    }
+    final key = {identity: publication.sid};
+    _frameCryptors[key] = frameCryptor;
+
+    try {
+      await frameCryptor.setEnabled(_enabled);
+      logger.info('_addLocalTrackSender, setKeyIndex: ${_keyProvider.getLatestIndex(identity)}');
+      await frameCryptor.setKeyIndex(_keyProvider.getLatestIndex(identity));
+      if (kIsWeb && publication.track!.codec != null) {
+        await frameCryptor.updateCodec(publication.track!.codec!);
+      }
+    } catch (error) {
+      logger.warning('_addLocalTrackSender: failed to set up frame cryptor: $error');
+      if (isCurrent()) _localTrackResults.remove(publication);
+      await _withdrawFrameCryptor(key, frameCryptor);
+      return;
+    }
+
+    if (!isCurrent()) {
+      // Unpublished during the setup. Whoever removes the encryptor from
+      // _frameCryptors releases it, the unpublish handler may already have.
+      await _withdrawFrameCryptor(key, frameCryptor);
+      return;
+    }
+    result._ready = true;
+    final state = result._state;
+    if (state != null) _emitLocalTrackState(event, state);
+  }
+
+  void _emitLocalTrackState(LocalTrackPublishedEvent event, E2EEState state) {
+    final participant = event.participant;
+    [participant.events, participant.room.events].emit(
+      TrackE2EEStateEvent(
+        participant: participant,
+        publication: event.publication,
+        state: state,
+      ),
     );
-    _frameCryptors[{identity: sid}] = frameCryptor;
-    await frameCryptor.setEnabled(_enabled);
-    logger.info('_addRtpSender, setKeyIndex: ${_keyProvider.getLatestIndex(identity)}');
-    await frameCryptor.setKeyIndex(_keyProvider.getLatestIndex(identity));
-    return frameCryptor;
+  }
+
+  Future<void> _withdrawFrameCryptor(Map<String, String> key, FrameCryptor frameCryptor) async {
+    if (!identical(_frameCryptors[key], frameCryptor)) return;
+    _frameCryptors.remove(key);
+    await _releaseFrameCryptor(frameCryptor);
+  }
+
+  Future<void> _releaseFrameCryptor(FrameCryptor frameCryptor) async {
+    frameCryptor.onFrameCryptorStateChanged = null;
+    try {
+      await frameCryptor.setEnabled(false);
+    } catch (error) {
+      logger.warning('failed to disable frame cryptor: $error');
+    }
+    try {
+      await frameCryptor.dispose();
+    } catch (error) {
+      logger.warning('failed to dispose frame cryptor: $error');
+    }
   }
 
   Future<FrameCryptor> _addRtpReceiver({
@@ -174,7 +272,7 @@ class E2EEManager {
     required String identity,
     required String sid,
   }) async {
-    final frameCryptor = await frameCryptorFactory.createFrameCryptorForRtpReceiver(
+    final frameCryptor = await _frameCryptorFactory.createFrameCryptorForRtpReceiver(
       participantId: identity,
       receiver: receiver,
       algorithm: _algorithm,

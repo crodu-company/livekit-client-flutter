@@ -122,6 +122,9 @@ class TestE2EEManager implements E2EEManager {
   }
 
   @override
+  LocalTrackE2EEResult? localTrackE2EEResult(LocalTrackPublication publication) => null;
+
+  @override
   Future<void> ratchetKey({String? participantId, int? keyIndex}) async {}
 
   @override
