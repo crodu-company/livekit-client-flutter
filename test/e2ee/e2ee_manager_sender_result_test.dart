@@ -109,6 +109,80 @@ void main() {
     expect(h.manager.localTrackE2EEResult(h.publication), isNull);
   });
 
+  test('no state event for a publication withdrawn while its encryptor is created', () async {
+    await h.setUp();
+    h.channel
+      ..stateOnEnable = 'ok'
+      ..createGate = Completer<void>();
+
+    h.emitPublished();
+    await h.settle();
+    h.emitUnpublished();
+    await h.settle();
+    h.channel.createGate!.complete();
+    await h.settle();
+    h.channel.report(h.channel.lastCryptorId, 'ok');
+    await h.settle();
+
+    expect(h.stateEvents, isEmpty);
+  });
+
+  test('no state event while a withdrawn encryptor is being released', () async {
+    await h.setUp();
+
+    h.emitPublished();
+    await h.settle();
+    // the native side reports while setEnabled(false) runs, before dispose()
+    h.channel.stateOnDisable = 'ok';
+    h.emitUnpublished();
+    await h.settle();
+
+    expect(h.channel.disposeCount(h.channel.lastCryptorId), 1);
+    expect(h.stateEvents, isEmpty);
+  });
+
+  test('no state event after the manager moves to another room mid-setup', () async {
+    await h.setUp();
+    h.channel
+      ..stateOnEnable = 'ok'
+      ..createGate = Completer<void>();
+
+    h.emitPublished();
+    await h.settle();
+    final other = Room();
+    await h.manager.setup(other);
+    h.channel.createGate!.complete();
+    await h.settle();
+    h.channel.report(h.channel.lastCryptorId, 'ok');
+    await h.settle();
+    await other.dispose();
+
+    expect(h.stateEvents, isEmpty);
+    expect(h.manager.localTrackE2EEResult(h.publication), isNull);
+  });
+
+  test('a replaced encryptor of the same publication no longer reports', () async {
+    await h.setUp();
+
+    h.emitPublished();
+    await h.settle();
+    final first = h.channel.lastCryptorId;
+    h.emitPublished();
+    await h.settle();
+    final second = h.channel.lastCryptorId;
+    expect(second, isNot(first));
+
+    h.channel.report(first, 'missingKey');
+    await h.settle();
+    expect(h.stateEvents, isEmpty);
+    expect(h.manager.localTrackE2EEResult(h.publication)?.state, isNull);
+
+    h.channel.report(second, 'ok');
+    await h.settle();
+    expect(h.stateEvents.map((e) => e.state), [E2EEState.kOk]);
+    expect(h.manager.localTrackE2EEResult(h.publication)?.state, E2EEState.kOk);
+  });
+
   test('a failure to create the encryptor is recorded', () async {
     // the manager's listeners run in the zone they were set up in
     final errors = <Object>[];

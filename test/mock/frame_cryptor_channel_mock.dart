@@ -44,6 +44,9 @@ class FrameCryptorChannelMock {
   /// State the native side reports while `setEnabled(true)` runs.
   String? stateOnEnable;
 
+  /// State the native side reports while `setEnabled(false)` runs.
+  String? stateOnDisable;
+
   /// How long `setEnabled(true)` takes to answer after reporting [stateOnEnable].
   Duration enableLatency = Duration.zero;
 
@@ -107,6 +110,11 @@ class FrameCryptorChannelMock {
         if (args['enabled'] == true && state != null) {
           report(args['frameCryptorId'] as String, state);
           await Future<void>.delayed(enableLatency);
+        }
+        final disableState = stateOnDisable;
+        if (args['enabled'] == false && disableState != null) {
+          report(args['frameCryptorId'] as String, disableState);
+          await Future<void>.delayed(const Duration(milliseconds: 20));
         }
         return {'result': true};
       case 'frameCryptorSetKeyIndex':
