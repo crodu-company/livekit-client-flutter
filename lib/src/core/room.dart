@@ -773,10 +773,18 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       logger.warning('Engine is already closed');
       return;
     }
-    await engine.disconnect();
-    if (!isPendingReconnect) {
-      await _engineListener.waitFor<EngineDisconnectedEvent>(duration: const Duration(seconds: 10));
+    // Listen before disconnecting: when the engine is already ending the
+    // session, engine.disconnect() returns after the event has been emitted.
+    final disconnected = isPendingReconnect
+        ? null
+        : _engineListener.waitFor<EngineDisconnectedEvent>(duration: const Duration(seconds: 10));
+    try {
+      await engine.disconnect();
+    } catch (_) {
+      disconnected?.ignore();
+      rethrow;
     }
+    await disconnected;
     await _cleanUp();
   }
 

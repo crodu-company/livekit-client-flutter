@@ -139,6 +139,10 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
   bool get isClosed => _isClosed;
 
+  // Teardown of a session that ended because a full reconnect is not allowed.
+  // Shared with disconnect() so the session ends with one EngineDisconnectedEvent.
+  Future<void>? _closing;
+
   bool get isPendingReconnect => _reconnectStart != null && _reconnectTimeout != null;
 
   final int _reconnectCount = defaultRetryDelaysInMs.length;
@@ -249,6 +253,7 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
 
     //reset state
     _isClosed = false;
+    _closing = null;
 
     try {
       // wait for socket to connect rtc server
@@ -1164,6 +1169,15 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     // resume), which the finally block dispatches. Mirrors client-sdk-js.
     final fullReconnect = fullReconnectOnNext;
     fullReconnectOnNext = false;
+
+    if (fullReconnect && !roomOptions.allowFullReconnect) {
+      // Every full reconnect request ends up here, including the escalation
+      // of a failed resume and a request that arrived during a resume.
+      logger.info('attemptReconnect: full reconnect not allowed, disconnecting');
+      await _close(DisconnectReason.disconnected);
+      return;
+    }
+
     _attemptIsFullReconnect = fullReconnect;
 
     var succeeded = false;
@@ -1620,6 +1634,11 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     DisconnectReason reason = DisconnectReason.clientInitiated,
   }) async {
     _isClosed = true;
+    final closing = _closing;
+    if (closing != null) {
+      // the session is already ending, wait for that instead of ending it twice
+      return closing;
+    }
     events.emit(EngineClosingEvent());
     if (connectionState == ConnectionState.connected) {
       await signalClient.sendLeave();
@@ -1633,6 +1652,15 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       await cleanUp();
       events.emit(EngineDisconnectedEvent(reason: reason));
     }
+  }
+
+  Future<void> _close(DisconnectReason reason) {
+    _isClosed = true;
+    return _closing ??= () async {
+      events.emit(EngineClosingEvent());
+      await cleanUp();
+      events.emit(EngineDisconnectedEvent(reason: reason));
+    }();
   }
 
   void setRegionUrlProvider(RegionUrlProvider provider) {

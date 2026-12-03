@@ -283,6 +283,14 @@ class RoomOptions {
   /// Options for SDK-owned network requests.
   final NetworkOptions networkOptions;
 
+  /// Whether the SDK may recover a lost session with a full reconnect, which
+  /// re-joins the room and republishes local tracks on new senders.
+  /// When false, a full reconnect request ends the session instead: the room
+  /// emits a single [RoomDisconnectedEvent] with [DisconnectReason.disconnected]
+  /// and the app decides how to rejoin. Resuming the session is not affected.
+  /// Defaults to true.
+  final bool allowFullReconnect;
+
   /// deprecated, use [createVisualizer] instead
   /// please refer to example/lib/widgets/sound_waveform.dart
   @Deprecated('Use createVisualizer instead')
@@ -303,6 +311,7 @@ class RoomOptions {
     this.enableVisualizer = false,
     this.fastPublish = true,
     this.networkOptions = const NetworkOptions(),
+    this.allowFullReconnect = true,
   });
 
   RoomOptions copyWith({
@@ -319,6 +328,7 @@ class RoomOptions {
     E2EEOptions? encryption,
     bool? fastPublish,
     NetworkOptions? networkOptions,
+    bool? allowFullReconnect,
   }) {
     return RoomOptions(
       defaultCameraCaptureOptions: defaultCameraCaptureOptions ?? this.defaultCameraCaptureOptions,
@@ -335,6 +345,7 @@ class RoomOptions {
       encryption: encryption ?? this.encryption,
       fastPublish: fastPublish ?? this.fastPublish,
       networkOptions: networkOptions ?? this.networkOptions,
+      allowFullReconnect: allowFullReconnect ?? this.allowFullReconnect,
     );
   }
 }
