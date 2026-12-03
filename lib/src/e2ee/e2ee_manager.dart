@@ -30,8 +30,8 @@ import 'key_provider.dart';
 import 'options.dart';
 
 /// The encryptor of a local publication, bound to the sender it was set up
-/// on. Kept by [E2EEManager] until the publication is unpublished, so its
-/// state can be read whether or not [TrackE2EEStateEvent] was observed.
+/// on. Kept by [E2EEManager] while the publication is one of its participant's,
+/// so its state can be read whether or not [TrackE2EEStateEvent] was observed.
 class LocalTrackE2EEResult {
   LocalTrackE2EEResult._(this.publication, this.sender);
 
@@ -43,6 +43,10 @@ class LocalTrackE2EEResult {
   E2EEState? _state;
   Object? _error;
   bool _ready = false;
+
+  // The encryptor once it is in E2EEManager._frameCryptors, under this key.
+  Map<String, String>? _key;
+  FrameCryptor? _frameCryptor;
 
   /// The last state reported by the encryptor. Null until the encryptor is
   /// set up and has reported a state.
@@ -72,8 +76,16 @@ class E2EEManager {
   }
 
   /// The encryptor result of a local [publication], or null when it is not
-  /// encrypted, its encryptor is not being set up yet, or it was unpublished.
-  LocalTrackE2EEResult? localTrackE2EEResult(LocalTrackPublication publication) => _localTrackResults[publication];
+  /// encrypted, its encryptor is not being set up yet, or it is no longer one
+  /// of its participant's publications.
+  LocalTrackE2EEResult? localTrackE2EEResult(LocalTrackPublication publication) =>
+      _isPublished(publication) ? _localTrackResults[publication] : null;
+
+  // Whether [publication] is still in its participant's publications. A
+  // publication leaves them before LocalTrackUnpublishedEvent, and a full
+  // reconnect (rePublishAllTracks) replaces them without that event.
+  static bool _isPublished(LocalTrackPublication publication) =>
+      identical(publication.participant.trackPublications[publication.sid], publication);
 
   Future<void> setup(Room room) async {
     if (_room != room) {
@@ -82,22 +94,22 @@ class E2EEManager {
       _listener = _room!.createListener();
       _listener!
         ..on<LocalTrackPublishedEvent>((event) async {
-          if (event.publication.encryptionType == EncryptionType.kNone ||
-              isAV1Codec(event.publication.track?.codec ?? '')) {
-            // no need to setup frame cryptor
-            return;
+          if (event.publication.encryptionType != EncryptionType.kNone &&
+              !isAV1Codec(event.publication.track?.codec ?? '')) {
+            await _addLocalTrackSender(event);
           }
-          await _addLocalTrackSender(event);
+          // a full reconnect publishes the tracks again without unpublishing
+          // the previous publications
+          await _releaseWithdrawnResults();
         })
         ..on<LocalTrackUnpublishedEvent>((event) async {
           _localTrackResults.remove(event.publication);
-          for (var key in _frameCryptors.keys.toList()) {
-            if (key.keys.first == event.participant.identity && key.values.first == event.publication.sid) {
-              final frameCryptor = _frameCryptors.remove(key);
-              await frameCryptor?.setEnabled(false);
-              await frameCryptor?.dispose();
-            }
-          }
+          await _releaseFrameCryptorsOf(event.participant.identity, event.publication.sid);
+          await _releaseWithdrawnResults();
+        })
+        ..on<RoomReconnectedEvent>((_) async {
+          // a full reconnect may not have published every track again
+          await _releaseWithdrawnResults();
         })
         ..on<TrackSubscribedEvent>((event) async {
           final codec = event.publication.mimeType.split('/')[1];
@@ -128,13 +140,7 @@ class E2EEManager {
           };
         })
         ..on<TrackUnsubscribedEvent>((event) async {
-          for (var key in _frameCryptors.keys.toList()) {
-            if (key.keys.first == event.participant.identity && key.values.first == event.publication.sid) {
-              final frameCryptor = _frameCryptors.remove(key);
-              await frameCryptor?.setEnabled(false);
-              await frameCryptor?.dispose();
-            }
-          }
+          await _releaseFrameCryptorsOf(event.participant.identity, event.publication.sid);
         });
       _dataPacketCryptor ??= await dataPacketCryptorFactory.createDataPacketCryptor(
         algorithm: _algorithm,
@@ -157,11 +163,14 @@ class E2EEManager {
     await _listener?.cancelAll();
     await _listener?.dispose();
     _listener = null;
-    for (var frameCryptor in _frameCryptors.values.toList()) {
-      await frameCryptor.dispose();
-    }
-    _frameCryptors.clear();
     _localTrackResults.clear();
+    // taken out of the map before they are released: a setup still running
+    // finds nothing to release
+    final frameCryptors = _frameCryptors.values.toList();
+    _frameCryptors.clear();
+    for (final frameCryptor in frameCryptors) {
+      await _releaseFrameCryptor(frameCryptor);
+    }
 
     await _dataPacketCryptor?.dispose();
     _dataPacketCryptor = null;
@@ -174,10 +183,16 @@ class E2EEManager {
     // Read the sender once: the encryptor and its result belong to this sender
     // even if the track moves to another one while the setup runs.
     final sender = publication.track!.sender!;
+    // already withdrawn from its participant: nothing to set up
+    if (!_isPublished(publication)) return;
     final result = LocalTrackE2EEResult._(publication, sender);
     _localTrackResults[publication] = result;
-    // False once the publication was unpublished or the manager cleaned up.
-    bool isCurrent() => identical(_localTrackResults[publication], result);
+    // False once the publication was withdrawn or the manager cleaned up.
+    bool isCurrent() => identical(_localTrackResults[publication], result) && _isPublished(publication);
+    // For a setup that releases its encryptor itself.
+    void dropResult() {
+      if (identical(_localTrackResults[publication], result)) _localTrackResults.remove(publication);
+    }
 
     final FrameCryptor frameCryptor;
     try {
@@ -189,7 +204,11 @@ class E2EEManager {
       );
     } catch (error) {
       logger.warning('_addLocalTrackSender: failed to create frame cryptor: $error');
-      if (isCurrent()) result._error = error;
+      if (isCurrent()) {
+        result._error = error;
+      } else {
+        dropResult();
+      }
       return;
     }
 
@@ -205,11 +224,14 @@ class E2EEManager {
     };
 
     if (!isCurrent()) {
+      dropResult();
       await _releaseFrameCryptor(frameCryptor);
       return;
     }
     final key = {identity: publication.sid};
     _frameCryptors[key] = frameCryptor;
+    result._key = key;
+    result._frameCryptor = frameCryptor;
 
     try {
       await frameCryptor.setEnabled(_enabled);
@@ -220,14 +242,15 @@ class E2EEManager {
       }
     } catch (error) {
       logger.warning('_addLocalTrackSender: failed to set up frame cryptor: $error');
-      if (isCurrent()) _localTrackResults.remove(publication);
+      dropResult();
       await _withdrawFrameCryptor(key, frameCryptor);
       return;
     }
 
     if (!isCurrent()) {
-      // Unpublished during the setup. Whoever removes the encryptor from
+      // Withdrawn during the setup. Whoever removes the encryptor from
       // _frameCryptors releases it, the unpublish handler may already have.
+      dropResult();
       await _withdrawFrameCryptor(key, frameCryptor);
       return;
     }
@@ -247,12 +270,39 @@ class E2EEManager {
     );
   }
 
+  /// Releases the encryptors of the track [sid] of [identity].
+  Future<void> _releaseFrameCryptorsOf(String identity, String sid) async {
+    for (final key in _frameCryptors.keys.toList()) {
+      if (key.keys.first == identity && key.values.first == sid) {
+        final frameCryptor = _frameCryptors.remove(key);
+        if (frameCryptor != null) await _releaseFrameCryptor(frameCryptor);
+      }
+    }
+  }
+
+  /// Drops the results of local publications that are no longer their
+  /// participant's and releases their encryptors. A setup still running for
+  /// one of them releases its own.
+  Future<void> _releaseWithdrawnResults() async {
+    for (final entry in _localTrackResults.entries.toList()) {
+      if (_isPublished(entry.key)) continue;
+      _localTrackResults.remove(entry.key);
+      final key = entry.value._key;
+      final frameCryptor = entry.value._frameCryptor;
+      if (key != null && frameCryptor != null) await _withdrawFrameCryptor(key, frameCryptor);
+    }
+  }
+
+  /// Releases [frameCryptor] if it is still in _frameCryptors under [key]:
+  /// whoever takes an encryptor out of the map releases it, once.
   Future<void> _withdrawFrameCryptor(Map<String, String> key, FrameCryptor frameCryptor) async {
     if (!identical(_frameCryptors[key], frameCryptor)) return;
     _frameCryptors.remove(key);
     await _releaseFrameCryptor(frameCryptor);
   }
 
+  /// Disables and disposes [frameCryptor]; it is disposed even when
+  /// disabling it fails.
   Future<void> _releaseFrameCryptor(FrameCryptor frameCryptor) async {
     frameCryptor.onFrameCryptorStateChanged = null;
     try {
