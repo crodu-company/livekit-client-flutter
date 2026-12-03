@@ -352,6 +352,112 @@ void main() {
       expectSingleLossDisconnect();
     });
 
+    test('a full reconnect the last attempt asks for ends the session once, with disconnect() running', () async {
+      await connect(peerConnectionCreate: _SlowClosePeerConnection.create);
+      final closeGate = _SlowClosePeerConnection.closeGate = Completer<void>();
+      addTearDown(() => _SlowClosePeerConnection.closeGate = null);
+
+      // every resume fails without asking for a full reconnect, but the last
+      final lastAttempt = defaultRetryDelaysInMs.length;
+      container.wsConnector.connectError = ConnectException('the resume failed', reason: ConnectionErrorReason.Timeout);
+      engine.events.on<EngineAttemptReconnectEvent>((event) {
+        if (event.attempt == lastAttempt) {
+          container.wsConnector.connectError = const WebSocketException('Failed to connect');
+        }
+      });
+      unawaited(_withoutRetryDelays(() => engine.handleReconnect(ClientDisconnectReason.signal)));
+      for (var i = 0; i < 200 && !engine.isClosed; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(engine.isClosed, isTrue, reason: 'the last attempt hit the limit, the session is being torn down');
+      expect(engine.connectionState, isNot(ConnectionState.connected));
+
+      // the app hangs up while the peer connections are still closing
+      final disconnecting = room.disconnect();
+      await settle();
+      closeGate.complete();
+      await disconnecting.timeout(const Duration(seconds: 2));
+      await settle();
+
+      expect(engineEvents.whereType<EngineDisconnectedEvent>(), hasLength(1));
+      expect(roomEvents.whereType<RoomDisconnectedEvent>(), hasLength(1));
+      expect(roomEvents.whereType<RoomDisconnectedEvent>().single.reason, DisconnectReason.reconnectAttemptsExceeded);
+      expect(roomEvents.whereType<RoomReconnectingEvent>(), isEmpty);
+      expect(engine.isClosed, isTrue);
+    });
+
+    test('a resume that cannot be retried ends the session once, with disconnect() running', () async {
+      await connect(peerConnectionCreate: _SlowClosePeerConnection.create);
+      final closeGate = _SlowClosePeerConnection.closeGate = Completer<void>();
+      addTearDown(() => _SlowClosePeerConnection.closeGate = null);
+
+      container.wsConnector.connectError = CertificatePinningException(
+        'pin mismatch',
+        host: Uri.parse(exampleUri).host,
+      );
+      container.wsConnector.onDispose();
+      for (var i = 0; i < 200 && engineEvents.whereType<EngineResumingEvent>().isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      // the failed resume is tearing the session down
+      await settle();
+
+      final disconnecting = room.disconnect();
+      await settle();
+      closeGate.complete();
+      await disconnecting.timeout(const Duration(seconds: 2));
+      await settle();
+
+      expect(engineEvents.whereType<EngineDisconnectedEvent>(), hasLength(1));
+      expect(roomEvents.whereType<RoomDisconnectedEvent>(), hasLength(1));
+      expect(roomEvents.whereType<RoomDisconnectedEvent>().single.reason, DisconnectReason.signalingConnectionFailure);
+      expect(engine.isClosed, isTrue);
+    });
+
+    test('disconnect() during the first connect ends the session once', () async {
+      resetMockDataChannels();
+      container = E2EContainer(roomOptions: const RoomOptions(allowFullReconnect: false));
+      room = container.room;
+      engine = container.engine;
+      roomEvents.clear();
+      engineEvents.clear();
+      room.events.listen(roomEvents.add);
+      engine.events.listen(engineEvents.add);
+
+      final stopwatch = Stopwatch()..start();
+      Object? connectError;
+      final connecting = room
+          .connect(exampleUri, token, connectOptions: const ConnectOptions(timeouts: _twoSecondTimeouts))
+          .then<void>((_) {}, onError: (Object error) => connectError = error);
+      // the server does not answer the join, the app hangs up and the server
+      // answers its leave
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      final disconnecting = room.disconnect();
+      container.wsConnector.onData(
+        lk_rtc.SignalResponse(
+          leave: lk_rtc.LeaveRequest(
+            action: lk_rtc.LeaveRequest_Action.DISCONNECT,
+            reason: lk_models.DisconnectReason.CLIENT_INITIATED,
+          ),
+        ).writeToBuffer(),
+      );
+      await disconnecting.timeout(const Duration(seconds: 2));
+      await connecting.timeout(const Duration(seconds: 4));
+      stopwatch.stop();
+      await settle();
+
+      expect(connectError, isNotNull, reason: 'the first connect fails');
+      expect(
+        stopwatch.elapsed,
+        lessThan(_twoSecondTimeouts.connection),
+        reason: 'the wait for the join ends with the session, not with its timeout',
+      );
+      expect(engineEvents.whereType<EngineDisconnectedEvent>(), hasLength(1));
+      expect(roomEvents.whereType<RoomDisconnectedEvent>(), hasLength(1));
+      expect(roomEvents.whereType<RoomDisconnectedEvent>().single.reason, DisconnectReason.clientInitiated);
+      expect(engine.isClosed, isTrue);
+    });
+
     test('engine.disconnect() during the close waits for it', () async {
       await connect();
 
@@ -482,7 +588,91 @@ void main() {
       expect(container.engine.connectionState, ConnectionState.disconnected);
       expect(container.room.localParticipant, isNull, reason: 'the room cleanup ran to the end');
     });
+
+    test('a remote track that never stops keeps neither the local tracks nor the transport open', () async {
+      resetMockDataChannels();
+      final container = E2EContainer();
+      addTearDown(container.dispose);
+      await container.connectRoom();
+      final remoteStopGate = Completer<void>();
+      // runs before the container is disposed
+      addTearDown(() => remoteStopGate.isCompleted ? null : remoteStopGate.complete());
+      final remote = await _addRemoteTrack(container, stopGate: remoteStopGate);
+      final local = _addLocalTrack(container.room, stopGate: Completer<void>()..complete());
+      final socket = container.wsConnector.socket!;
+
+      final uncaught = <Object>[];
+      final outcome = _disconnectWithLimit(
+        container.room,
+        const Duration(milliseconds: 100),
+        uncaught,
+        cleanUpStepLimit: const Duration(milliseconds: 100),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+
+      expect(remote.stopStarted, isTrue, reason: 'the remote track is being stopped');
+      expect(remoteStopGate.isCompleted, isFalse, reason: 'and never stops');
+      expect(local.stopStarted, isTrue, reason: 'the local capture is stopped all the same');
+      expect(socket.isDisposed, isTrue, reason: 'the signal connection is closed');
+      expect(container.engine.publisher, isNull, reason: 'the peer connections are closed');
+      expect(container.engine.subscriber, isNull);
+
+      final error = await outcome.timeout(const Duration(seconds: 2));
+      expect(error, isA<lk_exceptions.TimeoutException>(), reason: 'disconnect() returns, with the timeout');
+      expect(uncaught, isEmpty);
+      expect(container.room.localParticipant, isNull, reason: 'the room cleanup ran to the end');
+      expect(container.room.remoteParticipants, isEmpty);
+    });
   });
+}
+
+/// The limit of one step of the room cleanup that may hang (stopping a track),
+/// as set in the SDK.
+const _cleanUpStepTimeout = Duration(seconds: 5);
+
+/// Runs [body] with the reconnect delays (jitter included, all under 8 s) cut
+/// to nothing; longer timers, such as the timeouts, are kept.
+Future<T> _withoutRetryDelays<T>(Future<T> Function() body) => runZoned(
+  body,
+  zoneSpecification: ZoneSpecification(
+    createTimer: (self, parent, zone, duration, callback) =>
+        parent.createTimer(zone, duration < const Duration(seconds: 8) ? Duration.zero : duration, callback),
+  ),
+);
+
+/// A subscribed remote microphone track of a new remote participant; stopping
+/// it ends only once [stopGate] completes.
+Future<_HangingRemoteAudioTrack> _addRemoteTrack(E2EContainer container, {required Completer<void> stopGate}) async {
+  await container.simulateRemoteParticipantJoin('remote');
+  final participant = container.room.remoteParticipants['remote']!;
+  final track = _HangingRemoteAudioTrack(_FakeMediaStream('remote-stream'), _FakeMediaStreamTrack(stopGate), stopGate);
+  participant.addTrackPublication(
+    RemoteTrackPublication<RemoteAudioTrack>(
+      participant: participant,
+      info: lk_models.TrackInfo(
+        sid: 'remote_mic_track_sid',
+        type: lk_models.TrackType.AUDIO,
+        source: lk_models.TrackSource.MICROPHONE,
+      ),
+      track: track,
+    ),
+  );
+  return track;
+}
+
+class _HangingRemoteAudioTrack extends RemoteAudioTrack {
+  _HangingRemoteAudioTrack(rtc.MediaStream stream, rtc.MediaStreamTrack mediaTrack, this.stopGate)
+    : super(TrackSource.microphone, stream, mediaTrack);
+
+  final Completer<void> stopGate;
+  bool stopStarted = false;
+
+  @override
+  Future<bool> stop() async {
+    stopStarted = true;
+    await stopGate.future;
+    return super.stop();
+  }
 }
 
 /// Spin until the SDK opens a new signal socket, returning its URI.
@@ -504,9 +694,21 @@ const _twoSecondTimeouts = Timeouts(
 );
 
 /// Room.disconnect() waits up to 10 s for the engine; in here that limit is
-/// [limit]. Completes with the error disconnect() ended with, or null. Errors
-/// nobody handled go to [uncaught].
-Future<Object?> _disconnectWithLimit(Room room, Duration limit, List<Object> uncaught) {
+/// [limit], and the limit of a cleanup step is [cleanUpStepLimit] when given.
+/// Completes with the error disconnect() ended with, or null. Errors nobody
+/// handled go to [uncaught].
+Future<Object?> _disconnectWithLimit(
+  Room room,
+  Duration limit,
+  List<Object> uncaught, {
+  Duration? cleanUpStepLimit,
+}) {
+  Duration limited(Duration duration) {
+    if (duration == const Duration(seconds: 10)) return limit;
+    if (cleanUpStepLimit != null && duration == _cleanUpStepTimeout) return cleanUpStepLimit;
+    return duration;
+  }
+
   final outcome = Completer<Object?>();
   runZonedGuarded(
     () {
@@ -519,8 +721,7 @@ Future<Object?> _disconnectWithLimit(Room room, Duration limit, List<Object> unc
     },
     (error, _) => uncaught.add(error),
     zoneSpecification: ZoneSpecification(
-      createTimer: (self, parent, zone, duration, callback) =>
-          parent.createTimer(zone, duration == const Duration(seconds: 10) ? limit : duration, callback),
+      createTimer: (self, parent, zone, duration, callback) => parent.createTimer(zone, limited(duration), callback),
     ),
   );
   return outcome.future;
