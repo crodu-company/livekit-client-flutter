@@ -780,6 +780,18 @@ void main() {
         expect(settingsSent().length, from);
       });
 
+      holdTest('an explicit disable() sends no stale external size once unsubscribe() has started', (
+        tester,
+        pub,
+      ) async {
+        await pub.updateTrack(await newVideoTrack());
+        pub.setExternalView(const VideoDimensions(640, 360));
+
+        unawaited(pub.unsubscribe());
+        await pub.disable();
+        expectRequest(lastSettingsFor(sid), disabled: true, quality: lk_models.VideoQuality.HIGH);
+      });
+
       holdTest('a withdrawn subscription permission sends no settings once it has started', (tester, pub) async {
         await holdWithChangedView(tester, pub);
         final from = settingsSent().length;
@@ -789,6 +801,24 @@ void main() {
         await tester.pump(afterDebounce);
         expect(settingsSent().length, from);
       });
+    });
+
+    holdTest('a track attached while the subscription is not allowed is requested at once', (tester, pub) async {
+      await pub.updateSubscriptionAllowed(false);
+      await pub.updateTrack(await newVideoTrack());
+
+      // Before the first visibility tick, as for any other attached track.
+      expectRequest(lastSettingsFor(sid), disabled: true, quality: lk_models.VideoQuality.HIGH);
+    });
+
+    holdTest('overlapping track replacements leave no visibility timer behind', (tester, pub) async {
+      // holdTest fails with a pending timer if one outlives the dispose of pub.
+      final first = await newVideoTrack();
+      final second = await newVideoTrack();
+      unawaited(pub.updateTrack(first));
+      unawaited(pub.updateTrack(second));
+      await tester.pump();
+      await tester.pump(oneTick);
     });
 
     holdTest('does nothing once the publication is disposed', (tester, pub) async {
