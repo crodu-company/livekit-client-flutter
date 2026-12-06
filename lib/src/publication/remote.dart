@@ -169,6 +169,9 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
   void _computeVideoViewVisibility({
     bool quick = false,
   }) {
+    // isDisposed is set before the dispose functions run, the cleanup of this
+    // publication may still be waiting for an earlier one.
+    if (isDisposed) return;
     //
     Size maxOfSizes(Size s1, Size s2) => Size(
       max(s1.width, s2.width),
