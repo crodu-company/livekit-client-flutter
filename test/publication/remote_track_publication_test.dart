@@ -965,6 +965,25 @@ void main() {
         expect(pub.subscribed, isFalse);
       });
 
+      holdTest('a first subscription in progress is not completed after a withdrawn permission', (tester, pub) async {
+        final participant = room.remoteParticipants.values.first;
+        participant.addTrackPublication(pub);
+        final from = settingsSent().length;
+
+        final stream = _FakeMediaStream('stream-$sid');
+        final mediaTrack = _FakeMediaStreamTrack(id: sid, kind: 'video');
+        await stream.addTrack(mediaTrack);
+        final adding = participant.addSubscribedMediaTrack(mediaTrack, stream, sid);
+        // The publication has no track yet: the withdrawal has none to drop.
+        expect(await settle(tester, pub.updateSubscriptionAllowed(false)), isTrue);
+
+        await settle(tester, adding);
+        expect(pub.subscriptionAllowed, isFalse, reason: 'the withdrawn permission must stay withdrawn');
+        expect(pub.track, isNull);
+        await tester.pump(afterDebounce);
+        expect(settingsSent().length, from);
+      });
+
       holdTest('a subscription in progress is not completed after a withdrawn permission', (tester, pub) async {
         final participant = room.remoteParticipants.values.first;
         participant.addTrackPublication(pub);
@@ -1039,6 +1058,77 @@ void main() {
       }
     });
 
+    holdTest('an attach in progress is not completed once its participant removes the publication', (
+      tester,
+      pub,
+    ) async {
+      final participant = room.remoteParticipants.values.first;
+      participant.addTrackPublication(pub);
+      final stream = _FakeMediaStream('stream-$sid');
+      final mediaTrack = _FakeMediaStreamTrack(id: sid, kind: 'video');
+      await stream.addTrack(mediaTrack);
+      final first = _StopGatedVideoTrack(TrackSource.camera, stream, mediaTrack);
+      final disposeGate = Completer<void>();
+      first.onDispose(() => disposeGate.future);
+      Future<void>? adding;
+      Future<void>? removing;
+      try {
+        await pub.updateTrack(first);
+        final from = settingsSent().length;
+
+        final nextStream = _FakeMediaStream('stream-$sid-next');
+        final nextMediaTrack = _FakeMediaStreamTrack(id: sid, kind: 'video');
+        await nextStream.addTrack(nextMediaTrack);
+        adding = participant.addSubscribedMediaTrack(nextMediaTrack, nextStream, sid); // waits for dispose(first)
+        removing = participant.removePublishedTrack(sid); // waits for stop(first)
+
+        // The attach resumes while the removal is still waiting for stop(first).
+        disposeGate.complete();
+        await settle(tester, adding);
+        expect(
+          participant.trackPublications.containsKey(sid),
+          isFalse,
+          reason: 'the removed publication stays removed',
+        );
+        expect(pub.track, first);
+        await tester.pump(afterDebounce);
+        expect(settingsSent().length, from);
+
+        first.stopGate.complete();
+        await settle(tester, removing);
+        expect(participant.trackPublications.containsKey(sid), isFalse);
+        expect(settingsSent().length, from);
+      } finally {
+        if (!disposeGate.isCompleted) disposeGate.complete();
+        if (!first.stopGate.isCompleted) first.stopGate.complete();
+        for (final pending in [adding, removing]) {
+          if (pending != null) await settle(tester, pending);
+        }
+      }
+    });
+
+    holdTest('a disposal in progress stops the visibility observation first', (tester, pub) async {
+      final track = await newVideoTrack();
+      await pub.updateTrack(track);
+      expect(pub.enabled, isFalse);
+      final from = settingsSent().length;
+
+      // A later dispose function runs first and keeps the disposal of pub
+      // from reaching the cleanup of the publication itself.
+      final gate = Completer<void>();
+      pub.onDispose(() => gate.future);
+      final disposing = pub.dispose();
+      try {
+        await mountView(tester, track, const Size(300, 100));
+        await tester.pump(oneTick);
+        expect(pub.enabled, isFalse, reason: 'a disposed publication computes no visibility');
+        expect(settingsSent().length, from);
+      } finally {
+        gate.complete();
+        await settle(tester, disposing);
+      }
+    });
+
     holdTest('explicit preferences send nothing once the publication is disposed', (tester, pub) async {
       await pub.updateTrack(await newVideoTrack());
       pub.setExternalView(const VideoDimensions(640, 360));
@@ -1065,16 +1155,21 @@ void main() {
   });
 }
 
-/// A video track whose stop() waits for [stopGate], which keeps the removal of
-/// its publication suspended.
+/// A video track whose first stop() waits for [stopGate], which keeps the
+/// removal of its publication suspended.
 class _StopGatedVideoTrack extends RemoteVideoTrack {
   final stopGate = Completer<void>();
 
   _StopGatedVideoTrack(super.source, super.stream, super.track);
 
+  var _stopped = false;
+
   @override
   Future<bool> stop() async {
-    await stopGate.future;
+    if (!_stopped) {
+      _stopped = true;
+      await stopGate.future;
+    }
     return super.stop();
   }
 }
