@@ -15,6 +15,7 @@
 @Timeout(Duration(seconds: 10))
 library;
 
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
@@ -287,22 +288,42 @@ void main() {
       return RemoteVideoTrack(TrackSource.camera, stream, track);
     }
 
-    // Registers a view of the given logical size (density 1) on [track] and
-    // mounts it, like a VideoTrackRenderer would.
-    Future<void> mountView(WidgetTester tester, RemoteVideoTrack track, Size size) async {
-      final registration =
-          track.viewRegistrations.firstOrNull ??
-          track.addViewRegistration(pixelDensity: const AdaptiveStreamPixelDensity.fixed(1.0));
+    // Registers views of the given logical sizes (one density each, default 1)
+    // on [track] and mounts them, like VideoTrackRenderers would. Calling it
+    // again resizes the same views.
+    Future<void> mountViews(
+      WidgetTester tester,
+      RemoteVideoTrack track,
+      List<Size> sizes, {
+      List<double>? densities,
+    }) async {
+      while (track.viewRegistrations.length < sizes.length) {
+        track.addViewRegistration(
+          pixelDensity: AdaptiveStreamPixelDensity.fixed(densities?[track.viewRegistrations.length] ?? 1.0),
+        );
+      }
       await tester.pumpWidget(
         Directionality(
           textDirection: TextDirection.ltr,
           child: Align(
             alignment: Alignment.topLeft,
-            child: SizedBox(key: registration.key, width: size.width, height: size.height),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (var i = 0; i < sizes.length; i++)
+                  SizedBox(
+                    key: track.viewRegistrations[i].key,
+                    width: sizes[i].width,
+                    height: sizes[i].height,
+                  ),
+              ],
+            ),
           ),
         ),
       );
     }
+
+    Future<void> mountView(WidgetTester tester, RemoteVideoTrack track, Size size) => mountViews(tester, track, [size]);
 
     // Disposing a track needs real async time, which the fake clock of
     // testWidgets does not provide. Dispose the outgoing track up front; the
@@ -445,14 +466,19 @@ void main() {
       expect(pub.enabled, isFalse);
 
       pub.setExternalView(null);
-      await pub.enable();
-      expect(lastSettingsFor(sid)!.disabled, isFalse);
+      await tester.pump(afterDebounce);
+      expectRequest(lastSettingsFor(sid), disabled: true, quality: lk_models.VideoQuality.HIGH);
 
+      await pub.enable();
       pub.setExternalView(const VideoDimensions(640, 360));
       await pub.disable();
+      expectRequest(lastSettingsFor(sid), disabled: true, width: 640, height: 360);
       await tester.pump(afterDebounce);
-      expect(lastSettingsFor(sid)!.disabled, isTrue);
       expect(pub.enabled, isFalse);
+
+      pub.setExternalView(null);
+      await tester.pump(afterDebounce);
+      expectRequest(lastSettingsFor(sid), disabled: true, quality: lk_models.VideoQuality.HIGH);
     });
 
     holdTest('an explicit enable() survives the release', (tester, pub) async {
@@ -461,9 +487,12 @@ void main() {
       pub.setExternalView(const VideoDimensions(640, 360));
       expectRequest(lastSettingsFor(sid), disabled: false, width: 640, height: 360);
       await pub.enable();
+      final sentBeforeRelease = settingsSent().length;
+
       pub.setExternalView(null);
       await tester.pump(afterDebounce);
-      expect(lastSettingsFor(sid)!.disabled, isFalse);
+      expect(settingsSent().length, greaterThan(sentBeforeRelease), reason: 'the release must produce a new request');
+      expectRequest(lastSettingsFor(sid), disabled: false, quality: lk_models.VideoQuality.HIGH);
       expect(pub.enabled, isTrue);
     });
 
@@ -525,12 +554,251 @@ void main() {
       expect(settingsSent().length, sentBefore);
     });
 
-    holdTest('ignores non-positive dimensions', (tester, pub) async {
+    holdTest('ignores invalid dimensions without a hold', (tester, pub) async {
       await pub.updateTrack(await newVideoTrack());
       final sentBefore = settingsSent().length;
 
       pub.setExternalView(const VideoDimensions(0, 360));
       pub.setExternalView(const VideoDimensions(640, 0));
+      await tester.pump(afterDebounce);
+      expect(settingsSent().length, sentBefore);
+    });
+
+    holdTest('invalid dimensions leave an active hold untouched', (tester, pub) async {
+      await pub.updateTrack(await newVideoTrack());
+      pub.setExternalView(const VideoDimensions(640, 360));
+      final sentBefore = settingsSent().length;
+
+      for (final invalid in const [
+        VideoDimensions(-1, 360),
+        VideoDimensions(640, -1),
+        VideoDimensions(0, 360),
+        VideoDimensions(640, 0),
+        VideoDimensions(65536, 360),
+        VideoDimensions(640, 65536),
+        VideoDimensions(3100000000, 3100000000),
+      ]) {
+        pub.setExternalView(invalid);
+      }
+      await tester.pump(afterDebounce);
+      expect(settingsSent().length, sentBefore);
+      expectRequest(lastSettingsFor(sid), disabled: false, width: 640, height: 360);
+
+      pub.setExternalView(null);
+      await tester.pump(afterDebounce);
+      expectRequest(lastSettingsFor(sid), disabled: true, quality: lk_models.VideoQuality.HIGH);
+    });
+
+    testWidgets('does nothing for a subscribed audio track', (tester) async {
+      await useAdaptiveRoom(tester);
+      final pub = RemoteTrackPublication<RemoteAudioTrack>(
+        participant: room.remoteParticipants.values.first,
+        info: lk_models.TrackInfo(sid: sid, name: 'audio', type: lk_models.TrackType.AUDIO),
+      );
+      try {
+        final stream = _FakeMediaStream('stream-$sid');
+        final track = _FakeMediaStreamTrack(id: sid, kind: 'audio');
+        await stream.addTrack(track);
+        await pub.updateTrack(RemoteAudioTrack(TrackSource.microphone, stream, track));
+        expect(pub.subscribed, isTrue);
+        final settingsBefore = settingsSent().length;
+        final subscriptionsBefore = subscriptionRequests();
+
+        pub.setExternalView(const VideoDimensions(640, 360));
+        expect(settingsSent().length, settingsBefore);
+        pub.setExternalView(null);
+        await tester.pump(afterDebounce);
+
+        expect(settingsSent().length, settingsBefore);
+        expect(subscriptionRequests(), subscriptionsBefore);
+        expect(pub.enabled, isTrue);
+      } finally {
+        await tester.runAsync(() => pub.dispose());
+      }
+    });
+
+    holdTest('a hold and the views of several densities share one aggregation in physical pixels', (tester, pub) async {
+      final track = await newVideoTrack();
+      // Physical sizes: 300x100 and 200x400.
+      await mountViews(tester, track, const [Size(300, 100), Size(100, 200)], densities: const [1.0, 2.0]);
+      await pub.updateTrack(track);
+      expectRequest(lastSettingsFor(sid), disabled: false, width: 300, height: 400);
+
+      // Width wins from the first view, height from the hold.
+      pub.setExternalView(const VideoDimensions(250, 500));
+      await tester.pump(afterDebounce);
+      expectRequest(lastSettingsFor(sid), disabled: false, width: 300, height: 500);
+
+      pub.setExternalView(null);
+      await tester.pump(afterDebounce);
+      expectRequest(lastSettingsFor(sid), disabled: false, width: 300, height: 400);
+    });
+
+    holdTest('fps is kept through the hold and the release', (tester, pub) async {
+      await pub.updateTrack(await newVideoTrack());
+      await pub.setVideoFPS(15);
+
+      pub.setExternalView(const VideoDimensions(640, 360));
+      expect(lastSettingsFor(sid)!.fps, 15);
+      await tester.pump(afterDebounce);
+      expect(lastSettingsFor(sid)!.fps, 15);
+
+      pub.setExternalView(null);
+      await tester.pump(afterDebounce);
+      expectRequest(lastSettingsFor(sid), disabled: true, quality: lk_models.VideoQuality.HIGH);
+      expect(lastSettingsFor(sid)!.fps, 15);
+    });
+
+    holdTest('layer info that changes during the hold decides the request after the release', (tester, pub) async {
+      lk_models.TrackInfo infoWithMediumLayer(int width, int height) => lk_models.TrackInfo(
+        sid: sid,
+        name: 'video',
+        type: lk_models.TrackType.VIDEO,
+        layers: [lk_models.VideoLayer(quality: lk_models.VideoQuality.MEDIUM, width: width, height: height)],
+      );
+
+      final track = await newVideoTrack();
+      await mountView(tester, track, const Size(300, 100));
+      pub.updateFromInfo(infoWithMediumLayer(640, 360));
+      await pub.updateTrack(track);
+      await pub.setVideoQuality(VideoQuality.MEDIUM);
+      // The view is smaller than the medium layer: it wins as dimensions.
+      expectRequest(lastSettingsFor(sid), disabled: false, width: 300, height: 100);
+
+      // The hold is not smaller than the medium layer: the quality wins.
+      pub.setExternalView(const VideoDimensions(640, 360));
+      expectRequest(lastSettingsFor(sid), disabled: false, quality: lk_models.VideoQuality.MEDIUM);
+
+      // The medium layer shrinks below the view while the hold is active.
+      pub.updateFromInfo(infoWithMediumLayer(160, 90));
+      pub.setExternalView(null);
+      await tester.pump(afterDebounce);
+      expectRequest(lastSettingsFor(sid), disabled: false, quality: lk_models.VideoQuality.MEDIUM);
+    });
+
+    holdTest('a view resized right before the release is read at the release', (tester, pub) async {
+      final track = await newVideoTrack();
+      await mountView(tester, track, const Size(300, 100));
+      await pub.updateTrack(track);
+      pub.setExternalView(const VideoDimensions(640, 360));
+
+      // No visibility tick runs between the resize and the release.
+      await mountView(tester, track, const Size(500, 500));
+      pub.setExternalView(null);
+      await tester.pump(afterDebounce);
+      expectRequest(lastSettingsFor(sid), disabled: false, width: 500, height: 500);
+    });
+
+    holdTest('a quality set while an update is pending is not overwritten by it', (tester, pub) async {
+      final track = await newVideoTrack();
+      await mountView(tester, track, const Size(300, 100));
+      await pub.updateTrack(track);
+      pub.setExternalView(const VideoDimensions(640, 360));
+      await mountView(tester, track, const Size(500, 500));
+      await tester.pump(oneTick); // schedules a debounced update
+      final from = settingsSent().length;
+
+      await pub.setVideoQuality(VideoQuality.LOW);
+      await tester.pump(afterDebounce);
+      final later = settingsSent().skip(from).toList();
+      expect(later, isNotEmpty);
+      for (final request in later) {
+        expect(request.quality, lk_models.VideoQuality.LOW, reason: request.toProto3Json().toString());
+      }
+    });
+
+    holdTest('a disable() issued while an update is pending is not overwritten by it', (tester, pub) async {
+      final track = await newVideoTrack();
+      await mountView(tester, track, const Size(300, 100));
+      await pub.updateTrack(track);
+      pub.setExternalView(const VideoDimensions(640, 360));
+      await mountView(tester, track, const Size(500, 500));
+      await tester.pump(oneTick); // schedules a debounced update
+      final from = settingsSent().length;
+
+      await pub.disable();
+      await tester.pump(afterDebounce);
+      final later = settingsSent().skip(from).toList();
+      expect(later, isNotEmpty);
+      for (final request in later) {
+        expect(request.disabled, isTrue, reason: request.toProto3Json().toString());
+      }
+    });
+
+    holdTest('a release followed by a hold at the already requested size reaches the server', (tester, pub) async {
+      final track = await newVideoTrack();
+      await mountView(tester, track, const Size(320, 180));
+      await pub.updateTrack(track);
+      expectRequest(lastSettingsFor(sid), disabled: false, width: 320, height: 180);
+
+      pub.setExternalView(const VideoDimensions(640, 360));
+      expectRequest(lastSettingsFor(sid), disabled: false, width: 640, height: 360);
+      pub.setExternalView(null);
+      pub.setExternalView(const VideoDimensions(320, 180));
+      await tester.pump(afterDebounce);
+      expectRequest(lastSettingsFor(sid), disabled: false, width: 320, height: 180);
+    });
+
+    holdTest('a release followed by a replaced track still reaches the server', (tester, pub) async {
+      final first = await newVideoTrack();
+      await mountView(tester, first, const Size(320, 180));
+      await pub.updateTrack(first);
+
+      pub.setExternalView(const VideoDimensions(640, 360));
+      pub.setExternalView(null); // schedules 320x180, not sent yet
+      await disposeOutgoing(tester, first);
+
+      final second = await newVideoTrack();
+      await mountView(tester, second, const Size(320, 180));
+      await pub.updateTrack(second);
+      await tester.pump(afterDebounce);
+      expectRequest(lastSettingsFor(sid), disabled: false, width: 320, height: 180);
+    });
+
+    // While the outgoing track is being disposed (which can take a while), the
+    // publication is already unsubscribed: nothing may be sent for it. The
+    // disposal never completes inside these tests, which keeps that window open.
+    group('while a subscription is being withdrawn', () {
+      Future<void> holdWithChangedView(WidgetTester tester, RemoteTrackPublication<RemoteVideoTrack> pub) async {
+        final track = await newVideoTrack();
+        await mountView(tester, track, const Size(300, 100));
+        await pub.updateTrack(track);
+        pub.setExternalView(const VideoDimensions(640, 360));
+        await mountView(tester, track, const Size(500, 500));
+        await tester.pump(oneTick); // a debounced update is pending
+      }
+
+      holdTest('unsubscribe() sends no settings once it has started', (tester, pub) async {
+        await holdWithChangedView(tester, pub);
+        final from = settingsSent().length;
+        final subscriptionsBefore = subscriptionRequests();
+
+        unawaited(pub.unsubscribe());
+        expect(subscriptionRequests(), subscriptionsBefore + 1);
+        pub.setExternalView(const VideoDimensions(800, 600));
+        await tester.pump(afterDebounce);
+        expect(settingsSent().length, from);
+      });
+
+      holdTest('a withdrawn subscription permission sends no settings once it has started', (tester, pub) async {
+        await holdWithChangedView(tester, pub);
+        final from = settingsSent().length;
+
+        unawaited(pub.updateSubscriptionAllowed(false));
+        pub.setExternalView(const VideoDimensions(800, 600));
+        await tester.pump(afterDebounce);
+        expect(settingsSent().length, from);
+      });
+    });
+
+    holdTest('does nothing once the publication is disposed', (tester, pub) async {
+      await pub.updateTrack(await newVideoTrack());
+      pub.setExternalView(const VideoDimensions(640, 360));
+      await tester.runAsync(() => pub.dispose());
+      final sentBefore = settingsSent().length;
+
+      pub.setExternalView(const VideoDimensions(800, 600));
+      pub.setExternalView(null);
       await tester.pump(afterDebounce);
       expect(settingsSent().length, sentBefore);
     });
