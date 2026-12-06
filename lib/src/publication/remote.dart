@@ -71,6 +71,10 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
   // Size (in physical pixels) held by a surface Flutter does not render, e.g. a
   // system picture-in-picture window. Counted like one more visible view.
   VideoDimensions? _externalViewDimensions;
+  // External views are rejected beyond 16 bits per axis, which keeps their area
+  // (compared in resolveVideoSettings) well inside 64 bits and the sizes inside
+  // the uint32 of the request.
+  static const int _maxExternalViewAxis = 0xFFFF;
 
   VideoQuality get videoQuality => _userPreference?.quality ?? VideoQuality.HIGH;
   VideoDimensions? get videoDimensions => _userPreference?.dimensions;
@@ -101,6 +105,10 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
     return super.subscribed ? TrackSubscriptionState.subscribed : TrackSubscriptionState.unsubscribed;
   }
 
+  // Adaptive stream is driving this publication: it is live, subscribed and
+  // has a video track whose visibility is being observed.
+  bool get _adaptiveStreamLive => !isDisposed && _adaptiveStreamActive && subscribed;
+
   @internal
   Future<void> updateStreamState(StreamState streamState) async {
     // return if no change
@@ -119,7 +127,10 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
 
   // used to report renderer visibility to the server
   // and optimize
+  // The last settings actually sent to the server.
   lk_rtc.UpdateTrackSettings? _lastSentTrackSettings;
+  // The settings scheduled by the debounce, not sent yet.
+  lk_rtc.UpdateTrackSettings? _pendingTrackSettings;
   Timer? _visibilityTimer;
 
   Function(lk_rtc.UpdateTrackSettings)? _setPendingTrackSettingsUpdateRequest;
@@ -159,6 +170,8 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
   void _computeVideoViewVisibility({
     bool quick = false,
   }) {
+    if (!_adaptiveStreamLive) return;
+
     //
     Size maxOfSizes(Size s1, Size s2) => Size(
       max(s1.width, s2.width),
@@ -209,14 +222,20 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
     final settings = _buildTrackSettings();
 
     // Only send new settings to server if it changed
-    if (settings != _lastSentTrackSettings) {
-      _lastSentTrackSettings = settings;
-      logger.fine('[Visibility] Change detected, quick: $quick');
-      if (quick) {
+    if (quick) {
+      // A quick update supersedes whatever is scheduled.
+      _cancelPendingTrackSettingsUpdate();
+      if (settings != _lastSentTrackSettings) {
+        logger.fine('[Visibility] Change detected, quick: $quick');
         _sendPendingTrackSettingsUpdateRequest(settings);
-      } else {
-        _setPendingTrackSettingsUpdateRequest?.call(settings);
       }
+    } else if (settings == _lastSentTrackSettings) {
+      // Back to what the server already has: drop a stale scheduled update.
+      _cancelPendingTrackSettingsUpdate();
+    } else if (settings != _pendingTrackSettings) {
+      _pendingTrackSettings = settings;
+      logger.fine('[Visibility] Change detected, quick: $quick');
+      _setPendingTrackSettingsUpdateRequest?.call(settings);
     }
   }
 
@@ -226,6 +245,7 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
     // snapshot could be sent after newer state (e.g. a manual setVideoQuality)
     // has already been applied, clobbering it.
     final settings = _buildTrackSettings();
+    _pendingTrackSettings = null;
     _lastSentTrackSettings = settings;
     logger.fine('[Visibility] Sending... ${settings.toProto3Json()}');
     participant.room.engine.signalClient.sendUpdateTrackSettings(settings);
@@ -235,13 +255,18 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
   @override
   Future<bool> updateTrack(covariant T? newValue) async {
     logger.fine('RemoteTrackPublication.updateTrack track: $newValue');
+    if (newValue != track) {
+      // Stop acting for the outgoing track before the first await: disposing it
+      // can take a while, and neither the visibility timer, a scheduled update
+      // nor an external view may send settings for it in the meantime.
+      _cancelPendingTrackSettingsUpdate();
+      _visibilityTimer?.cancel();
+      _adaptiveStreamActive = false;
+      _externalViewDimensions = null;
+    }
     final didUpdate = await super.updateTrack(newValue);
 
     if (didUpdate) {
-      // Stop current visibility timer (if exists)
-      _cancelPendingTrackSettingsUpdateRequest?.call();
-      _visibilityTimer?.cancel();
-
       // The track changed, so any adaptive-stream visibility computed for the
       // previous track is stale. Reset to the construction defaults so it can't
       // leak into a later _buildTrackSettings (e.g. via enable() / disable(),
@@ -249,7 +274,6 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
       // observer below while adaptive stream is active.
       _adaptiveStreamDimensions = null;
       _adaptiveStreamVisible = true;
-      _externalViewDimensions = null;
 
       final roomOptions = participant.room.roomOptions;
       if (roomOptions.adaptiveStream && newValue is RemoteVideoTrack) {
@@ -264,7 +288,6 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
           logger.finer('[Visibility] VideoView did build');
           if (_lastSentTrackSettings?.disabled == true) {
             // quick enable
-            _cancelPendingTrackSettingsUpdateRequest?.call();
             _computeVideoViewVisibility(quick: true);
           }
         };
@@ -355,19 +378,19 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
   /// [setVideoQuality] and [setVideoDimensions] are not affected: explicit
   /// preferences keep their precedence. Replacing the track drops the hold.
   void setExternalView(VideoDimensions? dimensions) {
-    if (!_adaptiveStreamActive || !subscribed) {
+    if (!_adaptiveStreamLive) {
       logger.fine('setExternalView ignored: no subscribed track with adaptive stream');
       return;
     }
-    if (dimensions != null && (dimensions.width <= 0 || dimensions.height <= 0)) {
-      logger.warning('setExternalView ignored: non-positive dimensions $dimensions');
+    if (dimensions != null &&
+        (dimensions.width <= 0 ||
+            dimensions.height <= 0 ||
+            dimensions.width > _maxExternalViewAxis ||
+            dimensions.height > _maxExternalViewAxis)) {
+      logger.warning('setExternalView ignored: unsupported dimensions $dimensions');
       return;
     }
     _externalViewDimensions = dimensions;
-    if (dimensions != null) {
-      // Same as a view appearing: a stale debounced update must not outlive it.
-      _cancelPendingTrackSettingsUpdateRequest?.call();
-    }
     _computeVideoViewVisibility(quick: dimensions != null);
   }
 
@@ -458,10 +481,15 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
     );
   }
 
+  void _cancelPendingTrackSettingsUpdate() {
+    _cancelPendingTrackSettingsUpdateRequest?.call();
+    _pendingTrackSettings = null;
+  }
+
   void _emitTrackUpdate() {
     // Cancel any pending debounced visibility update so its (now potentially
     // stale) snapshot cannot fire after — and clobber — this immediate update.
-    _cancelPendingTrackSettingsUpdateRequest?.call();
+    _cancelPendingTrackSettingsUpdate();
     final settings = _buildTrackSettings();
     _lastSentTrackSettings = settings;
     participant.room.engine.signalClient.sendUpdateTrackSettings(settings);

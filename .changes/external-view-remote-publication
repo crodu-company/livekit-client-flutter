@@ -1,0 +1,1 @@
+minor type="added" "Add RemoteTrackPublication.setExternalView to keep a remote video flowing, at a given size, for a view Flutter does not render such as a system picture-in-picture window"
