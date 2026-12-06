@@ -128,6 +128,11 @@ abstract class TrackPublication<T extends Track> extends Disposable {
     return true;
   }
 
+  /// Makes an updateTrack in progress install nothing: the caller has taken
+  /// over the track of this publication (e.g. withdrawn or removed it).
+  @protected
+  void supersedeTrackUpdates() => _trackUpdates++;
+
   void _attachTrackListener(T track) {
     // listen for Track's muted events
     final listener = track.createListener()

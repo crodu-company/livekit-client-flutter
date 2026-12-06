@@ -314,10 +314,12 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
   }
 
   // Ends the visibility observation of the current track: invalidates code
-  // resumed later and the callbacks set up for it, drops a scheduled update and
-  // the external view. Restarted only by updateTrack for a new track.
+  // resumed later, the callbacks set up for it and a track update in progress,
+  // drops a scheduled update and the external view. Restarted only by
+  // updateTrack for a new track.
   void _stopObservingTrack() {
     _trackGeneration++;
+    supersedeTrackUpdates();
     _cancelPendingTrackSettingsUpdateRequest?.call();
     _visibilityTimer?.cancel();
     _adaptiveStreamActive = false;
@@ -533,6 +535,9 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
     _subscriptionAllowed = allowed;
 
     logger.fine('updateSubscriptionAllowed allowed: ${allowed}');
+    // A withdrawn permission ends the observation before anything else, also
+    // when no track is attached yet but one is being attached.
+    if (!_subscriptionAllowed) _stopObservingTrack();
     if (_subscriptionAllowed && _adaptiveStreamActive) {
       // The visibility of a track attached while the subscription was not
       // allowed has not been sent yet (RemoteParticipant.addSubscribedMediaTrack
