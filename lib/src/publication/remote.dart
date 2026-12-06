@@ -145,9 +145,7 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
 
     // register dispose func
     onDispose(() async {
-      _cancelPendingTrackSettingsUpdateRequest?.call();
-      _visibilityTimer?.cancel();
-      _resetViewVisibility();
+      _stopObservingTrack();
       // this object is responsible for disposing track
       await this.track?.dispose();
     });
@@ -251,16 +249,11 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
   Future<bool> updateTrack(covariant T? newValue) async {
     logger.fine('RemoteTrackPublication.updateTrack track: $newValue');
     final replacing = newValue != track;
-    final generation = replacing ? ++_trackGeneration : _trackGeneration;
-    if (replacing) {
-      // Stop acting for the outgoing track before the first await: disposing
-      // it can take a while, and nothing may be computed or sent for it, nor an
-      // external view accepted, in the meantime.
-      _cancelPendingTrackSettingsUpdateRequest?.call();
-      _visibilityTimer?.cancel();
-      _adaptiveStreamActive = false;
-      _resetViewVisibility();
-    }
+    // Stop acting for the outgoing track before the first await: disposing it
+    // can take a while, and nothing may be computed or sent for it, nor an
+    // external view accepted, in the meantime.
+    if (replacing) _stopObservingTrack();
+    final generation = _trackGeneration;
 
     final didUpdate = await super.updateTrack(newValue);
 
@@ -314,6 +307,22 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
 
     return didUpdate;
   }
+
+  // Ends the visibility observation of the current track: invalidates code
+  // resumed later and the callbacks set up for it, drops a scheduled update and
+  // the external view. Restarted only by updateTrack for a new track.
+  void _stopObservingTrack() {
+    _trackGeneration++;
+    _cancelPendingTrackSettingsUpdateRequest?.call();
+    _visibilityTimer?.cancel();
+    _adaptiveStreamActive = false;
+    _resetViewVisibility();
+  }
+
+  /// Called by the participant before the first await of removing this
+  /// publication: from then on it observes and sends nothing on its own.
+  @internal
+  void prepareForRemoval() => _stopObservingTrack();
 
   // Back to the construction defaults of the adaptive-stream visibility, with
   // no external view, so none of it can leak into a later _buildTrackSettings

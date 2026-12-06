@@ -305,6 +305,7 @@ class RemoteParticipant extends Participant<RemoteTrackPublication> {
       logger.warning('Publication not found $trackSid');
       return;
     }
+    pub.prepareForRemoval();
     final track = pub.track;
     // if has track
     if (track != null) {
