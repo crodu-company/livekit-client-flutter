@@ -68,6 +68,16 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
   bool _adaptiveStreamActive = false;
   // Whether at least one view of this track is currently visible/sized.
   bool _adaptiveStreamVisible = true;
+  // Size (in physical pixels) of a view Flutter does not render, e.g. a system
+  // picture-in-picture window. Counted like one more visible view.
+  VideoDimensions? _externalViewDimensions;
+  // External views are rejected beyond 16 bits per axis, which keeps their area
+  // (compared in resolveVideoSettings) inside 64 bits and the sizes inside the
+  // uint32 of the request.
+  static const int _maxExternalViewAxis = 0xFFFF;
+  // Bumped by every track replacement. Code resumed after an await, and the
+  // callbacks set up for a track, act only while it is unchanged.
+  int _trackGeneration = 0;
 
   VideoQuality get videoQuality => _userPreference?.quality ?? VideoQuality.HIGH;
   VideoDimensions? get videoDimensions => _userPreference?.dimensions;
@@ -97,6 +107,10 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
     if (!_subscriptionAllowed) return TrackSubscriptionState.notAllowed;
     return super.subscribed ? TrackSubscriptionState.subscribed : TrackSubscriptionState.unsubscribed;
   }
+
+  // The gate of every update this publication sends on its own (visibility
+  // observer, its debounce, external view): only for a live, subscribed track.
+  bool get _maySendTrackSettings => !isDisposed && subscribed;
 
   @internal
   Future<void> updateStreamState(StreamState streamState) async {
@@ -133,6 +147,7 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
     onDispose(() async {
       _cancelPendingTrackSettingsUpdateRequest?.call();
       _visibilityTimer?.cancel();
+      _resetViewVisibility();
       // this object is responsible for disposing track
       await this.track?.dispose();
     });
@@ -184,6 +199,11 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
         .nonNulls
         .toList();
 
+    final externalView = _externalViewDimensions;
+    if (externalView != null) {
+      viewSizes.add(Size(externalView.width.toDouble(), externalView.height.toDouble()));
+    }
+
     logger.finer('[Visibility] ${track?.sid} watching ${viewSizes.length} views...');
 
     if (viewSizes.isNotEmpty) {
@@ -197,6 +217,8 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
       _adaptiveStreamDimensions = null;
       _adaptiveStreamVisible = false;
     }
+
+    if (!_maySendTrackSettings) return;
 
     final settings = _buildTrackSettings();
 
@@ -213,6 +235,7 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
   }
 
   void _sendPendingTrackSettingsUpdateRequest(lk_rtc.UpdateTrackSettings _) {
+    if (!_maySendTrackSettings) return;
     // Re-build from the current state at fire time instead of replaying the
     // snapshot captured when the debounce was scheduled. Otherwise a stale
     // snapshot could be sent after newer state (e.g. a manual setVideoQuality)
@@ -227,45 +250,28 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
   @override
   Future<bool> updateTrack(covariant T? newValue) async {
     logger.fine('RemoteTrackPublication.updateTrack track: $newValue');
+    final replacing = newValue != track;
+    final generation = replacing ? ++_trackGeneration : _trackGeneration;
+    if (replacing) {
+      // Stop acting for the outgoing track before the first await: disposing
+      // it can take a while, and nothing may be computed or sent for it, nor an
+      // external view accepted, in the meantime.
+      _cancelPendingTrackSettingsUpdateRequest?.call();
+      _visibilityTimer?.cancel();
+      _adaptiveStreamActive = false;
+      _resetViewVisibility();
+    }
+
     final didUpdate = await super.updateTrack(newValue);
 
     if (didUpdate) {
-      // Stop current visibility timer (if exists)
-      _cancelPendingTrackSettingsUpdateRequest?.call();
-      _visibilityTimer?.cancel();
+      // The track under this publication has just changed, even if a later
+      // replacement has superseded this one: what was derived from the views of
+      // the previous track, an external view included, is void. Repopulated by
+      // the visibility observer while adaptive stream is active.
+      _resetViewVisibility();
 
-      // The track changed, so any adaptive-stream visibility computed for the
-      // previous track is stale. Reset to the construction defaults so it can't
-      // leak into a later _buildTrackSettings (e.g. via enable() / disable(),
-      // which emit regardless of visibility). Repopulated by the visibility
-      // observer below while adaptive stream is active.
-      _adaptiveStreamDimensions = null;
-      _adaptiveStreamVisible = true;
-
-      final roomOptions = participant.room.roomOptions;
-      if (roomOptions.adaptiveStream && newValue is RemoteVideoTrack) {
-        _adaptiveStreamActive = true;
-        // Start monitoring visibility
-        _visibilityTimer = Timer.periodic(
-          const Duration(milliseconds: 300),
-          (_) => _computeVideoViewVisibility(),
-        );
-
-        newValue.onVideoViewBuild = () {
-          logger.finer('[Visibility] VideoView did build');
-          if (_lastSentTrackSettings?.disabled == true) {
-            // quick enable
-            _cancelPendingTrackSettingsUpdateRequest?.call();
-            _computeVideoViewVisibility(quick: true);
-          }
-        };
-
-        _computeVideoViewVisibility(quick: true);
-      } else {
-        _adaptiveStreamActive = false;
-      }
-
-      if (newValue != null) {
+      if (newValue != null && !isDisposed) {
         // if new Track has been set to this RemoteTrackPublication,
         // update the Track's muted state from the latest info.
         newValue.updateMuted(
@@ -275,7 +281,47 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
       }
     }
 
+    // Resumed after an await: go on only for the latest replacement of a live
+    // publication. A superseded one or a disposed publication starts nothing.
+    if (!didUpdate || isDisposed || generation != _trackGeneration) return didUpdate;
+
+    final roomOptions = participant.room.roomOptions;
+    if (roomOptions.adaptiveStream && newValue is RemoteVideoTrack) {
+      _adaptiveStreamActive = true;
+      // Start monitoring visibility
+      _visibilityTimer = Timer.periodic(
+        const Duration(milliseconds: 300),
+        (_) {
+          if (generation != _trackGeneration) return;
+          _computeVideoViewVisibility();
+        },
+      );
+
+      newValue.onVideoViewBuild = () {
+        if (isDisposed || generation != _trackGeneration) return;
+        logger.finer('[Visibility] VideoView did build');
+        if (_lastSentTrackSettings?.disabled == true) {
+          // quick enable
+          _cancelPendingTrackSettingsUpdateRequest?.call();
+          _computeVideoViewVisibility(quick: true);
+        }
+      };
+
+      _computeVideoViewVisibility(quick: true);
+    } else {
+      _adaptiveStreamActive = false;
+    }
+
     return didUpdate;
+  }
+
+  // Back to the construction defaults of the adaptive-stream visibility, with
+  // no external view, so none of it can leak into a later _buildTrackSettings
+  // (e.g. via enable() / disable(), which emit regardless of visibility).
+  void _resetViewVisibility() {
+    _externalViewDimensions = null;
+    _adaptiveStreamDimensions = null;
+    _adaptiveStreamVisible = true;
   }
 
   bool _isManualOperationAllowed() {
@@ -330,6 +376,39 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
     if (!_isManualOperationAllowed()) return;
     _fps = newValue;
     _emitTrackUpdate();
+  }
+
+  /// Keep this track flowing for a view that Flutter does not render, such as a
+  /// system picture-in-picture window shown while the app is in the background.
+  ///
+  /// With adaptive stream, the requested size and visibility are derived from
+  /// the views registered in Flutter. [dimensions] (in physical pixels) counts
+  /// as one more visible view in that same computation, so the track stays
+  /// enabled and is requested at least at this size. Pass `null` to release it:
+  /// the request then reflects the current views and preferences, as computed
+  /// now, not what it was before.
+  ///
+  /// Only acts on a subscribed video track while adaptive stream is active;
+  /// otherwise nothing is stored or sent. The subscription, [enable]/[disable],
+  /// [setVideoQuality], [setVideoDimensions] and [setVideoFPS] are not
+  /// affected: explicit preferences keep their precedence. Replacing the track
+  /// drops the external view.
+  void setExternalView(VideoDimensions? dimensions) {
+    if (!_adaptiveStreamActive || !_maySendTrackSettings) {
+      logger.fine('setExternalView ignored: no subscribed video track with adaptive stream');
+      return;
+    }
+    if (dimensions != null &&
+        (dimensions.width <= 0 ||
+            dimensions.height <= 0 ||
+            dimensions.width > _maxExternalViewAxis ||
+            dimensions.height > _maxExternalViewAxis)) {
+      logger.warning('setExternalView ignored: unsupported dimensions $dimensions');
+      return;
+    }
+    if (dimensions == _externalViewDimensions) return;
+    _externalViewDimensions = dimensions;
+    _computeVideoViewVisibility(quick: true);
   }
 
   Future<void> enable() async {
@@ -438,6 +517,12 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
     _subscriptionAllowed = allowed;
 
     logger.fine('updateSubscriptionAllowed allowed: ${allowed}');
+    if (_subscriptionAllowed && _adaptiveStreamActive) {
+      // The visibility of a track attached while the subscription was not
+      // allowed has not been sent yet (RemoteParticipant.addSubscribedMediaTrack
+      // attaches the track first).
+      _computeVideoViewVisibility(quick: true);
+    }
     // emit events
     [
       participant.events,
