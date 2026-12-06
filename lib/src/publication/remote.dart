@@ -513,6 +513,8 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
   }
 
   void _emitTrackUpdate() {
+    // A disposed publication sends nothing, explicit preferences included.
+    if (isDisposed) return;
     // Cancel any pending debounced visibility update so its (now potentially
     // stale) snapshot cannot fire after — and clobber — this immediate update.
     _cancelPendingTrackSettingsUpdateRequest?.call();
