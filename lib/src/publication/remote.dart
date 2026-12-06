@@ -105,9 +105,9 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
     return super.subscribed ? TrackSubscriptionState.subscribed : TrackSubscriptionState.unsubscribed;
   }
 
-  // Adaptive stream is driving this publication: it is live, subscribed and
-  // has a video track whose visibility is being observed.
-  bool get _adaptiveStreamLive => !isDisposed && _adaptiveStreamActive && subscribed;
+  // Adaptive stream is observing the visibility of this publication's video
+  // track, and the publication has not been disposed.
+  bool get _adaptiveStreamLive => !isDisposed && _adaptiveStreamActive;
 
   @internal
   Future<void> updateStreamState(StreamState streamState) async {
@@ -261,19 +261,22 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
       // nor an external view may send settings for it in the meantime.
       _cancelPendingTrackSettingsUpdate();
       _visibilityTimer?.cancel();
+      // Any adaptive-stream visibility computed for the previous track is
+      // stale. Reset to the construction defaults so it can't leak into a later
+      // _buildTrackSettings (e.g. via enable() / disable(), which emit
+      // regardless of visibility). Repopulated by the visibility observer below
+      // while adaptive stream is active.
       _adaptiveStreamActive = false;
+      _adaptiveStreamDimensions = null;
+      _adaptiveStreamVisible = true;
       _externalViewDimensions = null;
     }
     final didUpdate = await super.updateTrack(newValue);
 
     if (didUpdate) {
-      // The track changed, so any adaptive-stream visibility computed for the
-      // previous track is stale. Reset to the construction defaults so it can't
-      // leak into a later _buildTrackSettings (e.g. via enable() / disable(),
-      // which emit regardless of visibility). Repopulated by the visibility
-      // observer below while adaptive stream is active.
-      _adaptiveStreamDimensions = null;
-      _adaptiveStreamVisible = true;
+      // Another update may have started a timer while this one was awaiting.
+      _cancelPendingTrackSettingsUpdate();
+      _visibilityTimer?.cancel();
 
       final roomOptions = participant.room.roomOptions;
       if (roomOptions.adaptiveStream && newValue is RemoteVideoTrack) {
@@ -378,7 +381,7 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
   /// [setVideoQuality] and [setVideoDimensions] are not affected: explicit
   /// preferences keep their precedence. Replacing the track drops the hold.
   void setExternalView(VideoDimensions? dimensions) {
-    if (!_adaptiveStreamLive) {
+    if (!_adaptiveStreamLive || !subscribed) {
       logger.fine('setExternalView ignored: no subscribed track with adaptive stream');
       return;
     }
