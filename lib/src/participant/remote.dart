@@ -241,7 +241,13 @@ class RemoteParticipant extends Participant<RemoteTrackPublication> {
       }
     }
 
-    await pub.updateTrack(track);
+    if (!await pub.updateTrack(track)) {
+      // A later update of the publication (another track, an unsubscribe, a
+      // withdrawn permission) or its disposal took over while the previous
+      // track was being disposed: this subscription is stale.
+      logger.fine('addSubscribedMediaTrack() superseded, sid: $trackSid');
+      return;
+    }
     await pub.updateSubscriptionAllowed(true);
     addTrackPublication(pub);
 

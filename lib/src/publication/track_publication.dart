@@ -66,6 +66,9 @@ abstract class TrackPublication<T extends Track> extends Disposable {
   @internal
   lk_models.TrackInfo? latestInfo;
 
+  // Bumped by every updateTrack that replaces the track.
+  int _trackUpdates = 0;
+
   TrackPublication({
     required lk_models.TrackInfo info,
     required T? track,
@@ -113,8 +116,12 @@ abstract class TrackPublication<T extends Track> extends Disposable {
   @internal
   Future<bool> updateTrack(T? newValue) async {
     if (_track == newValue) return false;
+    final update = ++_trackUpdates;
     // dispose previous track (if exists)
     await _track?.dispose();
+    // A later update, or the disposal of this publication, took over while the
+    // previous track was being disposed: this one installs nothing.
+    if (update != _trackUpdates || isDisposed) return false;
     _track = newValue;
     if (newValue != null) _attachTrackListener(newValue);
 

@@ -264,26 +264,26 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
 
     final didUpdate = await super.updateTrack(newValue);
 
-    if (didUpdate) {
-      // The track under this publication has just changed, even if a later
-      // replacement has superseded this one: what was derived from the views of
-      // the previous track, an external view included, is void. Repopulated by
-      // the visibility observer while adaptive stream is active.
-      _resetViewVisibility();
-
-      if (newValue != null && !isDisposed) {
-        // if new Track has been set to this RemoteTrackPublication,
-        // update the Track's muted state from the latest info.
-        newValue.updateMuted(
-          _metadataMuted,
-          shouldNotify: false, // don't emit event since this is initial state
-        );
-      }
+    if (!didUpdate) {
+      // Superseded by a later replacement, or this publication was disposed,
+      // while the previous track was being disposed: newValue was not
+      // installed, and this publication owns it.
+      if (replacing && newValue != null && newValue != track) await newValue.dispose();
+      return false;
     }
 
     // Resumed after an await: go on only for the latest replacement of a live
     // publication. A superseded one or a disposed publication starts nothing.
-    if (!didUpdate || isDisposed || generation != _trackGeneration) return didUpdate;
+    if (isDisposed || generation != _trackGeneration) return didUpdate;
+
+    if (newValue != null) {
+      // if new Track has been set to this RemoteTrackPublication,
+      // update the Track's muted state from the latest info.
+      newValue.updateMuted(
+        _metadataMuted,
+        shouldNotify: false, // don't emit event since this is initial state
+      );
+    }
 
     final roomOptions = participant.room.roomOptions;
     if (roomOptions.adaptiveStream && newValue is RemoteVideoTrack) {
