@@ -252,7 +252,12 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
     // Stop acting for the outgoing track before the first await: disposing it
     // can take a while, and nothing may be computed or sent for it, nor an
     // external view accepted, in the meantime.
-    if (replacing) _stopObservingTrack();
+    if (replacing) {
+      _stopObservingTrack();
+      // Settings sent for the previous track say nothing about the new one:
+      // its first computed settings are sent even if they are equal.
+      _lastSentTrackSettings = null;
+    }
     final generation = _trackGeneration;
 
     final didUpdate = await super.updateTrack(newValue);
