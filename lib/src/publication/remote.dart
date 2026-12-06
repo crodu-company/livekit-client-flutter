@@ -68,6 +68,9 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
   bool _adaptiveStreamActive = false;
   // Whether at least one view of this track is currently visible/sized.
   bool _adaptiveStreamVisible = true;
+  // Size (in physical pixels) held by a surface Flutter does not render, e.g. a
+  // system picture-in-picture window. Counted like one more visible view.
+  VideoDimensions? _externalViewDimensions;
 
   VideoQuality get videoQuality => _userPreference?.quality ?? VideoQuality.HIGH;
   VideoDimensions? get videoDimensions => _userPreference?.dimensions;
@@ -184,6 +187,11 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
         .nonNulls
         .toList();
 
+    final externalView = _externalViewDimensions;
+    if (externalView != null) {
+      viewSizes.add(Size(externalView.width.toDouble(), externalView.height.toDouble()));
+    }
+
     logger.finer('[Visibility] ${track?.sid} watching ${viewSizes.length} views...');
 
     if (viewSizes.isNotEmpty) {
@@ -241,6 +249,7 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
       // observer below while adaptive stream is active.
       _adaptiveStreamDimensions = null;
       _adaptiveStreamVisible = true;
+      _externalViewDimensions = null;
 
       final roomOptions = participant.room.roomOptions;
       if (roomOptions.adaptiveStream && newValue is RemoteVideoTrack) {
@@ -330,6 +339,36 @@ class RemoteTrackPublication<T extends RemoteTrack> extends TrackPublication<T> 
     if (!_isManualOperationAllowed()) return;
     _fps = newValue;
     _emitTrackUpdate();
+  }
+
+  /// Keep this track flowing for a view that Flutter does not render, such as a
+  /// system picture-in-picture window shown while the app is in the background.
+  ///
+  /// With adaptive stream, the requested size and visibility are derived from the
+  /// views registered in Flutter. [dimensions] (in physical pixels) counts as one
+  /// more visible view in that same computation, so the track stays enabled and
+  /// is requested at least at this size. Pass `null` to release it: the request
+  /// then reflects the current views and preferences, not what it was before.
+  ///
+  /// Only acts on a subscribed video track while adaptive stream is active;
+  /// otherwise nothing is stored or sent. The subscription, [enable]/[disable],
+  /// [setVideoQuality] and [setVideoDimensions] are not affected: explicit
+  /// preferences keep their precedence. Replacing the track drops the hold.
+  void setExternalView(VideoDimensions? dimensions) {
+    if (!_adaptiveStreamActive || !subscribed) {
+      logger.fine('setExternalView ignored: no subscribed track with adaptive stream');
+      return;
+    }
+    if (dimensions != null && (dimensions.width <= 0 || dimensions.height <= 0)) {
+      logger.warning('setExternalView ignored: non-positive dimensions $dimensions');
+      return;
+    }
+    _externalViewDimensions = dimensions;
+    if (dimensions != null) {
+      // Same as a view appearing: a stale debounced update must not outlive it.
+      _cancelPendingTrackSettingsUpdateRequest?.call();
+    }
+    _computeVideoViewVisibility(quick: dimensions != null);
   }
 
   Future<void> enable() async {
