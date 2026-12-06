@@ -332,6 +332,29 @@ void main() {
       await tester.runAsync(() => track.dispose());
     }
 
+    // A track whose disposal waits for the returned completer, which keeps a
+    // replacement of it suspended at its await.
+    Future<(RemoteVideoTrack, Completer<void>)> newGatedVideoTrack() async {
+      final track = await newVideoTrack();
+      final gate = Completer<void>();
+      // Dispose functions run last-added first: this one runs before the rest.
+      track.onDispose(() => gate.future);
+      return (track, gate);
+    }
+
+    // Lets [future] complete: the rest of a track disposal needs real async
+    // time, the code resumed after it runs on the fake clock.
+    Future<T> settle<T>(WidgetTester tester, Future<T> future) async {
+      var done = false;
+      unawaited(future.whenComplete(() => done = true));
+      for (var i = 0; i < 50 && !done; i++) {
+        await tester.pump();
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 1)));
+      }
+      expect(done, isTrue, reason: 'the future did not complete');
+      return future;
+    }
+
     List<lk_rtc.UpdateTrackSettings> settingsSent() =>
         connector.socket.sent.where((r) => r.hasTrackSetting()).map((r) => r.trackSetting).toList();
 
@@ -589,6 +612,12 @@ void main() {
       expectRequest(lastSettingsFor(sid), disabled: true, quality: lk_models.VideoQuality.HIGH);
     });
 
+    holdTest('accepts the largest supported dimensions on both axes', (tester, pub) async {
+      await pub.updateTrack(await newVideoTrack());
+      pub.setExternalView(const VideoDimensions(65535, 65535));
+      expectRequest(lastSettingsFor(sid), disabled: false, width: 65535, height: 65535);
+    });
+
     testWidgets('does nothing for a subscribed audio track', (tester) async {
       await useAdaptiveRoom(tester);
       final pub = RemoteTrackPublication<RemoteAudioTrack>(
@@ -665,13 +694,17 @@ void main() {
       // The view is smaller than the medium layer: it wins as dimensions.
       expectRequest(lastSettingsFor(sid), disabled: false, width: 300, height: 100);
 
-      // The hold is not smaller than the medium layer: the quality wins.
-      pub.setExternalView(const VideoDimensions(640, 360));
-      expectRequest(lastSettingsFor(sid), disabled: false, quality: lk_models.VideoQuality.MEDIUM);
+      // The hold is still smaller than the medium layer: it wins as dimensions.
+      pub.setExternalView(const VideoDimensions(400, 400));
+      expectRequest(lastSettingsFor(sid), disabled: false, width: 400, height: 400);
 
-      // The medium layer shrinks below the view while the hold is active.
+      // The medium layer shrinks below the view while the hold is active; no
+      // visibility tick runs before the release.
       pub.updateFromInfo(infoWithMediumLayer(160, 90));
+      final from = settingsSent().length;
       pub.setExternalView(null);
+      expect(settingsSent().length, from + 1, reason: 'the release must produce a new request at once');
+      expectRequest(lastSettingsFor(sid), disabled: false, quality: lk_models.VideoQuality.MEDIUM);
       await tester.pump(afterDebounce);
       expectRequest(lastSettingsFor(sid), disabled: false, quality: lk_models.VideoQuality.MEDIUM);
     });
@@ -685,6 +718,8 @@ void main() {
       // No visibility tick runs between the resize and the release.
       await mountView(tester, track, const Size(500, 500));
       pub.setExternalView(null);
+      expectRequest(lastSettingsFor(sid), disabled: false, width: 500, height: 500);
+      expect(connector.socket.sent.where((r) => r.hasSubscription()), isEmpty);
       await tester.pump(afterDebounce);
       expectRequest(lastSettingsFor(sid), disabled: false, width: 500, height: 500);
     });
@@ -703,7 +738,7 @@ void main() {
       final later = settingsSent().skip(from).toList();
       expect(later, isNotEmpty);
       for (final request in later) {
-        expect(request.quality, lk_models.VideoQuality.LOW, reason: request.toProto3Json().toString());
+        expectRequest(request, disabled: false, quality: lk_models.VideoQuality.LOW);
       }
     });
 
@@ -803,6 +838,28 @@ void main() {
       });
     });
 
+    holdTest('a track attached again after a withdrawn permission is requested once it is allowed', (
+      tester,
+      pub,
+    ) async {
+      // The first track has no views: hidden, as the next one will be.
+      await pub.updateTrack(await newVideoTrack());
+      expectRequest(lastSettingsFor(sid), disabled: true, quality: lk_models.VideoQuality.HIGH);
+      expect(await settle(tester, pub.updateSubscriptionAllowed(false)), isTrue);
+      final from = settingsSent().length;
+
+      // The order of RemoteParticipant.addSubscribedMediaTrack.
+      await pub.updateTrack(await newVideoTrack());
+      pub.setExternalView(const VideoDimensions(640, 360));
+      await tester.pump(oneTick);
+      expect(settingsSent().length, from, reason: 'nothing is sent while the subscription is not allowed');
+      await pub.updateSubscriptionAllowed(true);
+
+      // At once, although the settings equal those sent for the previous track.
+      expect(settingsSent().length, from + 1);
+      expectRequest(lastSettingsFor(sid), disabled: true, quality: lk_models.VideoQuality.HIGH);
+    });
+
     holdTest('a track attached while the subscription is not allowed is requested once it is allowed', (
       tester,
       pub,
@@ -835,29 +892,6 @@ void main() {
     // happened to the publication in the meantime, the replacement may resume
     // only if it is still the latest one of a live publication.
     group('a track replacement resumed after its await', () {
-      // A track whose disposal waits for the returned completer, which keeps a
-      // replacement of it suspended at its await.
-      Future<(RemoteVideoTrack, Completer<void>)> newGatedVideoTrack() async {
-        final track = await newVideoTrack();
-        final gate = Completer<void>();
-        // Dispose functions run last-added first: this one runs before the rest.
-        track.onDispose(() => gate.future);
-        return (track, gate);
-      }
-
-      // Lets [future] complete: the rest of a track disposal needs real async
-      // time, the code resumed after it runs on the fake clock.
-      Future<T> settle<T>(WidgetTester tester, Future<T> future) async {
-        var done = false;
-        unawaited(future.whenComplete(() => done = true));
-        for (var i = 0; i < 50 && !done; i++) {
-          await tester.pump();
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 1)));
-        }
-        expect(done, isTrue, reason: 'the future did not complete');
-        return future;
-      }
-
       holdTest('starts no visibility timer when the publication was disposed meanwhile', (tester, pub) async {
         // holdTest fails with a pending timer if one outlives the dispose of pub.
         final (first, gate) = await newGatedVideoTrack();
@@ -869,12 +903,16 @@ void main() {
         final from = settingsSent().length;
 
         gate.complete();
-        expect(await settle(tester, replacing), isTrue);
+        expect(await settle(tester, replacing), isFalse);
+        expect(pub.track, first, reason: 'a disposed publication installs no new track');
         await tester.pump(afterDebounce);
         expect(settingsSent().length, from);
       });
 
-      holdTest('does not keep an external view set for the track that replaced it', (tester, pub) async {
+      holdTest('a superseded replacement installs nothing and keeps the newer track with its external view', (
+        tester,
+        pub,
+      ) async {
         final (first, gate) = await newGatedVideoTrack();
         await pub.updateTrack(first);
 
@@ -888,23 +926,24 @@ void main() {
         // The external view of the third track.
         pub.setExternalView(const VideoDimensions(640, 360));
         expectRequest(lastSettingsFor(sid), disabled: false, width: 640, height: 360);
-
-        // The first replacement resumes and installs second over third.
-        gate.complete();
-        expect(await settle(tester, replacingFirst), isTrue);
-        expect(pub.track, second);
-
         final from = settingsSent().length;
-        await pub.disable();
-        expectRequest(lastSettingsFor(sid), disabled: true, quality: lk_models.VideoQuality.HIGH);
+
+        // The first replacement resumes: superseded, it installs nothing.
+        gate.complete();
+        expect(await settle(tester, replacingFirst), isFalse);
+        expect(pub.track, third);
+        expect(second.isDisposed, isTrue, reason: 'the publication owns the track it was given');
         await tester.pump(afterDebounce);
-        final later = settingsSent().skip(from).toList();
-        expect(later, isNotEmpty);
-        for (final request in later) {
-          expect(request.hasWidth() || request.hasHeight(), isFalse, reason: request.toProto3Json().toString());
+        for (final request in settingsSent().skip(from)) {
+          expectRequest(request, disabled: false, width: 640, height: 360);
         }
-        // The base class does not dispose a track replaced before it was installed.
-        await tester.runAsync(() => third.dispose());
+
+        // The hold of the third track is still there.
+        await pub.disable();
+        expectRequest(lastSettingsFor(sid), disabled: true, width: 640, height: 360);
+        pub.setExternalView(null);
+        await pub.enable();
+        expectRequest(lastSettingsFor(sid), disabled: false, quality: lk_models.VideoQuality.HIGH);
       });
 
       holdTest('sends nothing when the subscription permission was withdrawn meanwhile', (tester, pub) async {
@@ -919,10 +958,32 @@ void main() {
         expect(await settle(tester, withdrawing), isTrue);
 
         gate.complete();
-        expect(await settle(tester, replacing), isTrue);
+        expect(await settle(tester, replacing), isFalse);
+        expect(pub.track, isNull, reason: 'the withdrawal came later and wins');
         await tester.pump(afterDebounce);
         expect(settingsSent().length, from, reason: 'nothing may be sent once the permission is withdrawn');
         expect(pub.subscribed, isFalse);
+      });
+
+      holdTest('a subscription in progress is not completed after a withdrawn permission', (tester, pub) async {
+        final participant = room.remoteParticipants.values.first;
+        participant.addTrackPublication(pub);
+        final (first, gate) = await newGatedVideoTrack();
+        await pub.updateTrack(first);
+
+        final stream = _FakeMediaStream('stream-$sid-next');
+        final mediaTrack = _FakeMediaStreamTrack(id: sid, kind: 'video');
+        await stream.addTrack(mediaTrack);
+        final adding = participant.addSubscribedMediaTrack(mediaTrack, stream, sid); // waits for first
+        final from = settingsSent().length;
+        expect(await settle(tester, pub.updateSubscriptionAllowed(false)), isTrue);
+
+        gate.complete();
+        await settle(tester, adding);
+        expect(pub.subscriptionAllowed, isFalse, reason: 'the withdrawn permission must stay withdrawn');
+        expect(pub.track, isNull);
+        await tester.pump(afterDebounce);
+        expect(settingsSent().length, from);
       });
 
       holdTest('ignores an external view set while the track is being replaced', (tester, pub) async {
@@ -943,6 +1004,53 @@ void main() {
       });
     });
 
+    holdTest('sends nothing while its participant removes it', (tester, pub) async {
+      final participant = room.remoteParticipants.values.first;
+      participant.addTrackPublication(pub);
+      final stream = _FakeMediaStream('stream-$sid');
+      final mediaTrack = _FakeMediaStreamTrack(id: sid, kind: 'video');
+      await stream.addTrack(mediaTrack);
+      final track = _StopGatedVideoTrack(TrackSource.camera, stream, mediaTrack);
+      Future<void>? removing;
+      // Never leave the dispose of pub waiting on the removal when an expectation fails.
+      try {
+        await mountView(tester, track, const Size(300, 100));
+        await pub.updateTrack(track);
+        pub.setExternalView(const VideoDimensions(640, 360));
+        await mountView(tester, track, const Size(500, 500));
+        await tester.pump(oneTick); // a debounced update is pending
+        final from = settingsSent().length;
+
+        removing = participant.removePublishedTrack(sid); // waits for track.stop()
+        pub.setExternalView(const VideoDimensions(800, 600));
+        track.onVideoViewBuild?.call();
+        await tester.pump(afterDebounce);
+        expect(settingsSent().length, from);
+
+        track.stopGate.complete();
+        await settle(tester, removing);
+        await tester.pump(afterDebounce);
+        expect(settingsSent().length, from);
+      } finally {
+        if (!track.stopGate.isCompleted) {
+          track.stopGate.complete();
+          if (removing != null) await settle(tester, removing);
+        }
+      }
+    });
+
+    holdTest('explicit preferences send nothing once the publication is disposed', (tester, pub) async {
+      await pub.updateTrack(await newVideoTrack());
+      pub.setExternalView(const VideoDimensions(640, 360));
+      await tester.runAsync(() => pub.dispose());
+      final from = settingsSent().length;
+
+      await pub.disable();
+      await pub.enable();
+      await tester.pump(afterDebounce);
+      expect(settingsSent().length, from);
+    });
+
     holdTest('does nothing once the publication is disposed', (tester, pub) async {
       await pub.updateTrack(await newVideoTrack());
       pub.setExternalView(const VideoDimensions(640, 360));
@@ -955,6 +1063,20 @@ void main() {
       expect(settingsSent().length, sentBefore);
     });
   });
+}
+
+/// A video track whose stop() waits for [stopGate], which keeps the removal of
+/// its publication suspended.
+class _StopGatedVideoTrack extends RemoteVideoTrack {
+  final stopGate = Completer<void>();
+
+  _StopGatedVideoTrack(super.source, super.stream, super.track);
+
+  @override
+  Future<bool> stop() async {
+    await stopGate.future;
+    return super.stop();
+  }
 }
 
 class _FakeMediaStream extends rtc.MediaStream {
